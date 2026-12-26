@@ -1,0 +1,209 @@
+namespace luup.engine
+
+// 1 kHz makes a frame a millisecond. The seam is then 3 frames.
+const RATE: f64 = 1000.0
+const CAPACITY: u64 = 1000
+const SETTINGS: Settings = Settings { deadline_ms: 150.0, release_ms: 100.0 }
+
+priv extern service Heap {
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<f32> = "calloc"
+    fn free(p: std.ffi.MutPtr<f32>) = "free"
+}
+
+/// An engine whose tape the test frees.
+priv fn fresh() -> Engine needs { Heap } {
+    let samples = tape_samples(CAPACITY, RATE)
+    let tape = Heap.calloc(std.ffi.CSize.from_u64(samples), std.ffi.CSize.from_u64(4))
+    Engine.new(tape, CAPACITY, RATE)
+}
+
+/// Feeds `n` frames of the constant `x` and returns the left output.
+priv fn run(mut e: Engine, n: u64, x: f32) -> Vec<f32> needs { std.Unsafe } {
+    let out: Vec<f32> = []
+    for _ in 0..n {
+        let (l, _) = e.frame(x, x)
+        out.push(l)
+    }
+    out
+}
+
+/// Feeds the ramp `from, from + 1, ..` for `n` frames.
+priv fn ramp(mut e: Engine, n: u64, from: u64) -> Vec<f32> needs { std.Unsafe } {
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let x = (from + i).to_f32()
+        let (l, r) = e.frame(x, -x)
+        assert r == -l
+        out.push(l)
+    }
+    out
+}
+
+priv fn silent(xs: Vec<f32>) -> bool {
+    for x in xs { if x != 0.0 { return false } }
+    true
+}
+
+test "a take loops from the very next frame, with its exact length" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        assert silent(ramp(mut e, 200, 1000))
+        e.set_active(false, SETTINGS)
+        let out = ramp(mut e, 600, 1200)
+        // The first frame already sounds, halfway up the first step of the 3-frame seam.
+        assert out[0] > 0.0
+        for i in 3..200 {
+            assert out[i] == (1000 + i).to_f32()
+            assert out[200 + i] == out[i]
+            assert out[400 + i] == out[i]
+        }
+    }
+}
+
+test "the seam has no jump" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 200, 0.5)
+        e.set_active(false, SETTINGS)
+        let out = run(mut e, 1000, 0.5)
+        for i in 3..1000 { assert (out[i] - 0.5).abs() < 0.0001 }
+    }
+}
+
+test "the deadline itself is a take, one frame less is a reset" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 149, 1.0)
+        e.set_active(false, SETTINGS)
+        assert !e.is_busy()
+        assert silent(run(mut e, 500, 1.0))
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 150, 1.0)
+        e.set_active(false, SETTINGS)
+        assert run(mut e, 10, 1.0)[9] == 1.0
+    }
+}
+
+test "a reset fades the loop out over the release time, then stays silent" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 200, 1.0)
+        e.set_active(false, SETTINGS)
+        let _ = run(mut e, 300, 1.0)
+        e.set_active(true, SETTINGS)
+        // The loop still plays while the press could be either.
+        for x in run(mut e, 50, 1.0) { assert (x - 1.0).abs() < 0.0001 }
+        e.set_active(false, SETTINGS)
+        let out = run(mut e, 100, 1.0)
+        for i in 1..100 { assert out[i] < out[i - 1] + 0.0001 }
+        assert (out[50] - 0.5).abs() < 0.02
+        assert out[98] > 0.0
+        assert run(mut e, 1, 1.0)[0] < 0.0001
+        assert silent(run(mut e, 500, 1.0))
+        assert !e.is_busy()
+    }
+}
+
+test "holding past the deadline replaces the loop" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 200, 1.0)
+        e.set_active(false, SETTINGS)
+        let _ = run(mut e, 300, 1.0)
+        e.set_active(true, SETTINGS)
+        let out = run(mut e, 250, 2.0)
+        assert (out[149] - 1.0).abs() < 0.0001
+        for i in 154..250 { assert out[i] == 0.0 }
+        e.set_active(false, SETTINGS)
+        let next = run(mut e, 600, 2.0)
+        for i in 3..600 { assert (next[i] - 2.0).abs() < 0.0001 }
+    }
+}
+
+test "a new take records cleanly while a reset loop still fades" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        let slow = Settings { deadline_ms: 150.0, release_ms: 900.0 }
+        e.set_active(true, slow)
+        let _ = run(mut e, 200, 1.0)
+        e.set_active(false, slow)
+        let _ = run(mut e, 50, 1.0)
+        e.set_active(true, slow)
+        let _ = run(mut e, 20, 1.0)
+        e.set_active(false, slow)
+        let _ = run(mut e, 10, 1.0)
+        e.set_active(true, slow)
+        let _ = run(mut e, 200, 4.0)
+        e.set_active(false, slow)
+        let out = run(mut e, 1000, 4.0)
+        assert out[3] > 4.5
+        assert out[999] == 4.0
+    }
+}
+
+test "a take that fills the tape starts looping by itself" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        e.set_active(true, SETTINGS)
+        assert silent(run(mut e, CAPACITY, 1.0))
+        assert run(mut e, 10, 1.0)[9] == 1.0
+        e.set_active(false, SETTINGS)
+        assert run(mut e, 10, 1.0)[9] == 1.0
+    }
+}
+
+test "an empty take never loops, even without a deadline" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        let none = Settings { deadline_ms: 0.0, release_ms: 0.0 }
+        e.set_active(true, none)
+        e.set_active(false, none)
+        assert !e.is_busy()
+        e.set_active(true, none)
+        let _ = run(mut e, 1, 1.0)
+        e.set_active(false, none)
+        assert run(mut e, 10, 1.0)[9] == 1.0
+    }
+}
+
+/// A small generator, since generated input can't reach tests that use C memory.
+@overflow(wrap)
+priv fn pick(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+test "random presses never write outside the tape" {
+    provide { std.Unsafe, Heap } {
+        for seed in 0..50 {
+            let e = fresh()
+            defer Heap.free(e.tape)
+            let state = seed
+            for turn in 0..40 {
+                let settings = Settings {
+                    deadline_ms: pick(mut state, 300).to_f64(),
+                    release_ms: pick(mut state, 900).to_f64(),
+                }
+                e.set_active(turn % 2 == 0, settings)
+                for x in run(mut e, pick(mut state, 400), 1.0) { assert x >= 0.0 && x < 3.1 }
+                for i in 0..SLOTS {
+                    assert e.slots[i].written <= CAPACITY + e.seam
+                    assert e.slots[i].phase == Phase.Empty || e.slots[i].len <= CAPACITY
+                }
+            }
+        }
+    }
+}

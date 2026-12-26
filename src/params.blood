@@ -1,0 +1,83 @@
+/// The three parameters: their ranges, and how a host shows and reads them.
+namespace luup.params
+
+pub const ACTIVE: u64 = 0
+pub const DEADLINE: u64 = 1
+pub const RELEASE: u64 = 2
+pub const COUNT: u64 = 3
+
+pub struct Param {
+    pub name: str
+    pub max: f64
+    pub default: f64
+    /// On or off, rather than milliseconds.
+    pub is_switch: bool = false
+}
+
+/// Parameter `id`, if there is one. All of them start at 0.
+pub fn find(id: u64) -> Option<Param> {
+    match id {
+        ACTIVE => .Some(Param { name: "Active", max: 1.0, default: 0.0, is_switch: true })
+        DEADLINE => .Some(Param { name: "Reset deadline", max: 1000.0, default: 150.0 })
+        RELEASE => .Some(Param { name: "Release", max: 10000.0, default: 500.0 })
+        _ => .None
+    }
+}
+
+/// `value` as the parameter can hold it. `None` for a value that isn't a number.
+pub fn Param.accept(p: Param, value: f64) -> Option<f64> {
+    if value.is_nan() { return .None }
+    if p.is_switch { return .Some(if value >= 0.5 { 1.0 } else { 0.0 }) }
+    .Some(std.num.clamp(value, 0.0, p.max))
+}
+
+pub fn Param.show(p: Param, value: f64) -> str {
+    let v = p.accept(value) ?? p.default
+    if p.is_switch { return if v == 1.0 { "On" } else { "Off" } }
+    let hundredths = (v * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let rest = hundredths % 100
+    if rest == 0 { return "$whole ms" }
+    if rest % 10 == 0 { return "$whole.${rest / 10} ms" }
+    if rest < 10 { "$whole.0$rest ms" } else { "$whole.$rest ms" }
+}
+
+/// Reads `On`, `Off`, `150`, `150 ms` or `1.5 s`.
+pub fn Param.parse(p: Param, text: str) -> Option<f64> {
+    let t = text.trim()
+    if p.is_switch {
+        if t == "On" || t == "on" || t == "ON" { return .Some(1.0) }
+        if t == "Off" || t == "off" || t == "OFF" { return .Some(0.0) }
+    }
+    let scale: f64 = 1.0
+    let digits = t.clone()
+    if t.ends_with("ms") {
+        digits = t[0..t.len() - 2].trim()
+    } else if t.ends_with("s") {
+        digits = t[0..t.len() - 1].trim()
+        scale = 1000.0
+    }
+    let v = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .None }
+    p.accept(v * scale)
+}
+
+test "defaults" {
+    let .Some(deadline) = find(DEADLINE) else { fail std.NotFound {} }
+    assert deadline.default == 150.0
+    assert find(COUNT).is_none()
+}
+
+test "text survives a round trip" {
+    let .Some(p) = find(RELEASE) else { fail std.NotFound {} }
+    for v in [0.0f64, 0.05, 0.5, 12.34, 150.0, 9999.99, 10000.0] {
+        let .Some(back) = p.parse(p.show(v)) else { fail std.NotFound {} }
+        assert (back - v).abs() < 0.0001
+    }
+    assert p.show(150.0) == "150 ms"
+    assert p.show(12.05) == "12.05 ms"
+    assert p.parse("1.5 s") == .Some(1500.0)
+    assert p.parse("99999") == .Some(10000.0)
+    assert p.parse("soon").is_none()
+    let .Some(active) = find(ACTIVE) else { fail std.NotFound {} }
+    assert active.show(1.0) == "On" && active.parse("Off") == .Some(0.0)
+}

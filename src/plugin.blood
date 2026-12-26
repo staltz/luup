@@ -1,0 +1,554 @@
+/// The CLAP plugin: tables of functions for the host, and the functions in them.
+///
+/// Each instance is one C allocation, because a Blood call can't keep Blood memory after it
+/// returns. It holds, in this order, the `clap_plugin_t` the host sees, the parameter values,
+/// a scratch area for saving state, the address of the host, and the engine.
+namespace luup.plugin
+
+const LONGEST_LOOP_SECONDS: f64 = 300.0
+
+/// Byte offsets inside an instance.
+const AT_PLUGIN_DATA: u64 = 8
+const AT_PARAMS: u64 = 96
+const AT_SCRATCH: u64 = 128
+const AT_HOST: u64 = 160
+const AT_ENGINE: u64 = 192
+
+/// Word offsets inside the tables that `native/entry.c` makes room for.
+const FACTORY: u64 = 0
+const DESCRIPTOR: u64 = 4
+const FEATURES: u64 = 16
+const PARAMS: u64 = 24
+const AUDIO_PORTS: u64 = 32
+const STATE: u64 = 36
+
+/// "Luup" in ASCII, then the version of the state format.
+const STATE_MAGIC: u32 = 0x7075754C
+const STATE_VERSION: u32 = 1
+const STATE_SIZE: u64 = 32
+
+priv extern service C {
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(p: std.ffi.MutPtr<u8>) = "free"
+    fn tables() -> std.ffi.MutPtr<u64> = "luup_tables"
+}
+
+/// The addresses of the exports below, with signatures that Blood checks against them.
+priv extern service Exports {
+    @c_symbol("luup_factory_count")
+    fn factory_count() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> u32>
+    @c_symbol("luup_factory_descriptor")
+    fn factory_descriptor() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32) -> Option<std.ffi.Ptr<u64>>>
+    @c_symbol("luup_factory_create")
+    fn factory_create() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<u8>, std.ffi.CStr) -> Option<std.ffi.Ptr<u8>>>
+    @c_symbol("luup_init")
+    fn init() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> bool>
+    @c_symbol("luup_destroy")
+    fn destroy() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>)>
+    @c_symbol("luup_activate")
+    fn activate() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, f64, u32, u32) -> bool>
+    @c_symbol("luup_deactivate")
+    fn deactivate() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>)>
+    @c_symbol("luup_start_processing")
+    fn start_processing() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> bool>
+    @c_symbol("luup_stop_processing")
+    fn stop_processing() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>)>
+    @c_symbol("luup_reset")
+    fn reset() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>)>
+    @c_symbol("luup_process")
+    fn process() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Process>) -> i32>
+    @c_symbol("luup_get_extension")
+    fn get_extension() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CStr) -> Option<std.ffi.Ptr<u64>>>
+    @c_symbol("luup_on_main_thread")
+    fn on_main_thread() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>)>
+    @c_symbol("luup_params_count")
+    fn params_count() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> u32>
+    @c_symbol("luup_params_info")
+    fn params_info() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, std.ffi.MutPtr<clap.ParamInfo>) -> bool>
+    @c_symbol("luup_params_value")
+    fn params_value() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, std.ffi.MutPtr<f64>) -> bool>
+    @c_symbol("luup_params_to_text")
+    fn params_to_text() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, f64, std.ffi.MutPtr<u8>, u32) -> bool>
+    @c_symbol("luup_params_from_text")
+    fn params_from_text() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, std.ffi.CStr, std.ffi.MutPtr<f64>) -> bool>
+    @c_symbol("luup_params_flush")
+    fn params_flush() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.EventList>, std.ffi.Ptr<clap.EventList>)>
+    @c_symbol("luup_ports_count")
+    fn ports_count() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, bool) -> u32>
+    @c_symbol("luup_ports_get")
+    fn ports_get() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, bool, std.ffi.MutPtr<clap.AudioPortInfo>) -> bool>
+    @c_symbol("luup_state_save")
+    fn state_save() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Stream>) -> bool>
+    @c_symbol("luup_state_load")
+    fn state_load() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Stream>) -> bool>
+}
+
+// Entry
+
+@export("luup_entry_init")
+pub fn entry_init(path: Option<std.ffi.Ptr<u8>>) -> bool {
+    provide { std.Unsafe, C, Exports } {
+        let t = C.tables()
+        fill(t.add(FACTORY), [
+            Exports.factory_count().raw(),
+            Exports.factory_descriptor().raw(),
+            Exports.factory_create().raw(),
+        ])
+        // The version is three 32-bit numbers, 1.2.11, then padding.
+        fill(t.add(DESCRIPTOR), [
+            1 | (2 << 32),
+            11,
+            c"com.staltz.luup".as_ptr(),
+            c"Luup".as_ptr(),
+            c"staltz".as_ptr(),
+            c"".as_ptr(),
+            c"".as_ptr(),
+            c"".as_ptr(),
+            c"0.1.0".as_ptr(),
+            c"A simple one-track looper".as_ptr(),
+            t.add(FEATURES).raw(),
+        ])
+        fill(t.add(FEATURES), [
+            c"audio-effect".as_ptr(),
+            c"utility".as_ptr(),
+            c"stereo".as_ptr(),
+            0,
+        ])
+        fill(t.add(PARAMS), [
+            Exports.params_count().raw(),
+            Exports.params_info().raw(),
+            Exports.params_value().raw(),
+            Exports.params_to_text().raw(),
+            Exports.params_from_text().raw(),
+            Exports.params_flush().raw(),
+        ])
+        fill(t.add(AUDIO_PORTS), [Exports.ports_count().raw(), Exports.ports_get().raw()])
+        fill(t.add(STATE), [Exports.state_save().raw(), Exports.state_load().raw()])
+    }
+    true
+}
+
+fn fill(to: std.ffi.MutPtr<u64>, words: [u64]) needs { std.Unsafe } {
+    for i in 0..words.len() { to.write_at(i, words[i]) }
+}
+
+@export("luup_entry_deinit")
+pub fn entry_deinit() {}
+
+@export("luup_entry_get_factory")
+pub fn entry_get_factory(id: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> {
+    if (id.to_str() ?? "") != "clap.plugin-factory" { return .None }
+    provide { std.Unsafe, C } { .Some(std.ffi.Ptr.as_const(C.tables().add(FACTORY))) }
+}
+
+// Factory
+
+@export("luup_factory_count")
+pub fn factory_count(factory: std.ffi.Ptr<u8>) -> u32 { 1 }
+
+@export("luup_factory_descriptor")
+pub fn factory_descriptor(factory: std.ffi.Ptr<u8>, index: u32) -> Option<std.ffi.Ptr<u64>> {
+    if index != 0 { return .None }
+    provide { std.Unsafe, C } { .Some(std.ffi.Ptr.as_const(C.tables().add(DESCRIPTOR))) }
+}
+
+@export("luup_factory_create")
+pub fn factory_create(
+    factory: std.ffi.Ptr<u8>,
+    host: std.ffi.Ptr<u8>,
+    id: std.ffi.CStr,
+) -> Option<std.ffi.Ptr<u8>> {
+    if (id.to_str() ?? "") != "com.staltz.luup" { return .None }
+    provide { std.Unsafe, C, Exports } {
+        let size = AT_ENGINE + std.mem.size_of<luup.engine.Engine>()
+        let .Some(p) = C.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(size)) else {
+            return .None
+        }
+        fill(std.ffi.MutPtr.from_raw<u64>(p.raw()), [
+            C.tables().add(DESCRIPTOR).raw(),
+            p.raw(),
+            Exports.init().raw(),
+            Exports.destroy().raw(),
+            Exports.activate().raw(),
+            Exports.deactivate().raw(),
+            Exports.start_processing().raw(),
+            Exports.stop_processing().raw(),
+            Exports.reset().raw(),
+            Exports.process().raw(),
+            Exports.get_extension().raw(),
+            Exports.on_main_thread().raw(),
+        ])
+        std.ffi.MutPtr.from_raw<u64>(p.byte_add(AT_HOST).raw()).write(host.raw())
+        for i in 0..luup.params.COUNT {
+            if luup.params.find(i) is .Some(param) { set_value(p, i, param.default) }
+        }
+        engine_at(p).write(luup.engine.Engine.new(std.ffi.MutPtr.null<f32>(), 0, 0.0))
+        .Some(std.ffi.Ptr.as_const(p))
+    }
+}
+
+// Instance access
+
+/// The instance behind a `clap_plugin_t`.
+fn instance(plugin: std.ffi.Ptr<u8>) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    let data = std.ffi.Ptr.from_raw<u64>(plugin.byte_add(AT_PLUGIN_DATA).raw())
+    std.ffi.MutPtr.from_raw<u8>(data.read())
+}
+
+fn engine_at(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<luup.engine.Engine> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<luup.engine.Engine>(p.byte_add(AT_ENGINE).raw())
+}
+
+fn values_at(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<f64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f64>(p.byte_add(AT_PARAMS).raw())
+}
+
+fn value(p: std.ffi.MutPtr<u8>, id: u64) -> f64 needs { std.Unsafe } { values_at(p).read_at(id) }
+
+/// Ignores unknown parameters and values that aren't numbers.
+fn set_value(p: std.ffi.MutPtr<u8>, id: u64, v: f64) needs { std.Unsafe } {
+    let .Some(param) = luup.params.find(id) else { return }
+    if param.accept(v) is .Some(ok) { values_at(p).write_at(id, ok) }
+}
+
+/// Brings the engine's switch in line with the Active parameter.
+fn sync_active(p: std.ffi.MutPtr<u8>, mut e: luup.engine.Engine) needs { std.Unsafe } {
+    let settings = luup.engine.Settings {
+        deadline_ms: value(p, luup.params.DEADLINE),
+        release_ms: value(p, luup.params.RELEASE),
+    }
+    e.set_active(value(p, luup.params.ACTIVE) == 1.0, settings)
+}
+
+// Plugin
+
+@export("luup_init")
+pub fn init(plugin: std.ffi.Ptr<u8>) -> bool { true }
+
+@export("luup_destroy")
+pub fn destroy(plugin: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe, C } {
+        let p = instance(plugin)
+        free_tape(engine_at(p).read())
+        C.free(p)
+    }
+}
+
+fn free_tape(e: luup.engine.Engine) needs { std.Unsafe, C } {
+    if !e.tape.is_null() { C.free(std.ffi.MutPtr.from_raw<u8>(e.tape.raw())) }
+}
+
+/// Sets aside the whole tape here, since the audio thread must not allocate. The system only
+/// backs the parts that get recorded with real memory. A loop survives reactivation at the same
+/// sample rate.
+@export("luup_activate")
+pub fn activate(plugin: std.ffi.Ptr<u8>, sample_rate: f64, min_frames: u32, max_frames: u32) -> bool {
+    if !(sample_rate >= 1000.0 && sample_rate <= 1000000.0) { return false }
+    provide { std.Unsafe, C } {
+        let at = engine_at(instance(plugin))
+        let e = at.read()
+        if !e.tape.is_null() && e.sample_rate == sample_rate { return true }
+        let capacity = (LONGEST_LOOP_SECONDS * sample_rate).to_u64()
+        let samples = luup.engine.tape_samples(capacity, sample_rate)
+        let tape = C.calloc(std.ffi.CSize.from_u64(samples), std.ffi.CSize.from_u64(4))
+        let .Some(fresh) = tape else { return false }
+        free_tape(e)
+        let samples_at = std.ffi.MutPtr.from_raw<f32>(fresh.raw())
+        at.write(luup.engine.Engine.new(samples_at, capacity, sample_rate))
+        true
+    }
+}
+
+@export("luup_deactivate")
+pub fn deactivate(plugin: std.ffi.Ptr<u8>) {}
+
+@export("luup_start_processing")
+pub fn start_processing(plugin: std.ffi.Ptr<u8>) -> bool { true }
+
+@export("luup_stop_processing")
+pub fn stop_processing(plugin: std.ffi.Ptr<u8>) {}
+
+@export("luup_reset")
+pub fn reset(plugin: std.ffi.Ptr<u8>) {
+    provide { std.Unsafe } {
+        let at = engine_at(instance(plugin))
+        let e = at.read()
+        e.clear()
+        at.write(e)
+    }
+}
+
+@export("luup_on_main_thread")
+pub fn on_main_thread(plugin: std.ffi.Ptr<u8>) {}
+
+/// The channels of one stereo port. A mono buffer stands in for both.
+@derive(Copy)
+struct Channels { left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32> }
+
+fn channels(b: clap.AudioBuffer) -> Option<Channels> needs { std.Unsafe } {
+    if b.data32.is_null() || b.channel_count == 0 { return .None }
+    let left = b.data32.read()
+    let right = if b.channel_count > 1 { b.data32.read_at(1) } else { left }
+    if left.is_null() || right.is_null() { return .None }
+    .Some(Channels { left, right })
+}
+
+/// Records the input and outputs only the loop, never the input. Parameter changes take effect on their own frame.
+@export("luup_process")
+pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32 {
+    provide { std.Unsafe } {
+        provide { clap.Host } {
+            let p = instance(plugin)
+            let at = engine_at(p)
+            let b = block.read()
+            let e = at.read()
+            if e.tape.is_null() || b.audio_outputs_count == 0 || b.audio_outputs.is_null() {
+                return clap.PROCESS_ERROR
+            }
+            let .Some(output) = channels(b.audio_outputs.read()) else { return clap.PROCESS_ERROR }
+            let input: Option<Channels> = if b.audio_inputs_count == 0 || b.audio_inputs.is_null() {
+                .None
+            } else {
+                channels(b.audio_inputs.read())
+            }
+
+            // Changes that came in outside of `process`: a flush, or loaded state.
+            sync_active(p, mut e)
+            let frames = b.frames_count.to_u64()
+            let done: u64 = 0
+            let events = event_count(b.in_events)
+            for i in 0..events {
+                if param_event(b.in_events, i) is .Some(event) {
+                    let until = std.num.min(event.header.time.to_u64(), frames)
+                    if until > done {
+                        render(mut e, input, output, done, until)
+                        done = until
+                    }
+                    set_value(p, event.param_id.to_u64(), event.value)
+                    sync_active(p, mut e)
+                }
+            }
+            render(mut e, input, output, done, frames)
+
+            // The output is never marked constant.
+            let first = b.audio_outputs.read()
+            first.constant_mask = 0
+            b.audio_outputs.write(first)
+            at.write(e)
+            if e.is_busy() { clap.PROCESS_CONTINUE } else { clap.PROCESS_CONTINUE_IF_NOT_QUIET }
+        }
+    }
+}
+
+/// Reads both inputs before writing, because the host may use the same buffers for the output.
+fn render(
+    mut e: luup.engine.Engine,
+    input: Option<Channels>,
+    output: Channels,
+    from: u64,
+    to: u64,
+) needs { std.Unsafe } {
+    for i in from..to {
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        if input is .Some(c) {
+            left = c.left.read_at(i)
+            right = c.right.read_at(i)
+        }
+        let (loop_left, loop_right) = e.frame(left, right)
+        output.left.write_at(i, loop_left)
+        output.right.write_at(i, loop_right)
+    }
+}
+
+fn event_count(list: std.ffi.Ptr<clap.EventList>) -> u32 needs { std.Unsafe, clap.Host } {
+    if list.is_null() { return 0 }
+    clap.Host.events_size(list.read().size, list)
+}
+
+/// Event `i`, if it sets a parameter for the whole plugin.
+fn param_event(
+    list: std.ffi.Ptr<clap.EventList>,
+    i: u32,
+) -> Option<clap.ParamValue> needs { std.Unsafe, clap.Host } {
+    let .Some(header) = clap.Host.events_get(list.read().get, list, i) else { return .None }
+    let h = header.read()
+    if h.space_id != 0 || h.kind != clap.EVENT_PARAM_VALUE { return .None }
+    .Some(std.ffi.Ptr.from_raw<clap.ParamValue>(header.raw()).read())
+}
+
+@export("luup_get_extension")
+pub fn get_extension(plugin: std.ffi.Ptr<u8>, id: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> {
+    let name = id.to_str() ?? ""
+    let at = if name == "clap.params" {
+        PARAMS
+    } else if name == "clap.audio-ports" {
+        AUDIO_PORTS
+    } else if name == "clap.state" {
+        STATE
+    } else {
+        return .None
+    }
+    provide { std.Unsafe, C } { .Some(std.ffi.Ptr.as_const(C.tables().add(at))) }
+}
+
+// Parameters
+
+@export("luup_params_count")
+pub fn params_count(plugin: std.ffi.Ptr<u8>) -> u32 { luup.params.COUNT.to_u32() }
+
+@export("luup_params_info")
+pub fn params_info(plugin: std.ffi.Ptr<u8>, index: u32, info: std.ffi.MutPtr<clap.ParamInfo>) -> bool {
+    let .Some(param) = luup.params.find(index.to_u64()) else { return false }
+    let stepped = if param.is_switch { clap.PARAM_IS_STEPPED } else { 0 }
+    provide { std.Unsafe } {
+        info.write(clap.ParamInfo {
+            id: index,
+            flags: clap.PARAM_IS_AUTOMATABLE | stepped,
+            cookie: 0,
+            name: [0; 256],
+            module: [0; 1024],
+            min_value: 0.0,
+            max_value: param.max,
+            default_value: param.default,
+        })
+        // `name` follows two 32-bit numbers and a pointer.
+        clap.write_text(std.ffi.MutPtr.from_raw<u8>(info.byte_add(16).raw()), clap.NAME_SIZE, param.name)
+    }
+    true
+}
+
+@export("luup_params_value")
+pub fn params_value(plugin: std.ffi.Ptr<u8>, id: u32, out: std.ffi.MutPtr<f64>) -> bool {
+    if id.to_u64() >= luup.params.COUNT { return false }
+    provide { std.Unsafe } { out.write(value(instance(plugin), id.to_u64())) }
+    true
+}
+
+@export("luup_params_to_text")
+pub fn params_to_text(
+    plugin: std.ffi.Ptr<u8>,
+    id: u32,
+    v: f64,
+    out: std.ffi.MutPtr<u8>,
+    size: u32,
+) -> bool {
+    let .Some(param) = luup.params.find(id.to_u64()) else { return false }
+    provide { std.Unsafe } { clap.write_text(out, size.to_u64(), param.show(v)) }
+    true
+}
+
+@export("luup_params_from_text")
+pub fn params_from_text(
+    plugin: std.ffi.Ptr<u8>,
+    id: u32,
+    text: std.ffi.CStr,
+    out: std.ffi.MutPtr<f64>,
+) -> bool {
+    let .Some(param) = luup.params.find(id.to_u64()) else { return false }
+    let .Some(v) = param.parse(text.to_str() ?? "") else { return false }
+    provide { std.Unsafe } { out.write(v) }
+    true
+}
+
+/// Parameter changes while no audio runs. `process` picks up the Active switch.
+@export("luup_params_flush")
+pub fn params_flush(
+    plugin: std.ffi.Ptr<u8>,
+    in_events: std.ffi.Ptr<clap.EventList>,
+    out_events: std.ffi.Ptr<clap.EventList>,
+) {
+    provide { std.Unsafe } {
+        provide { clap.Host } {
+            let p = instance(plugin)
+            for i in 0..event_count(in_events) {
+                if param_event(in_events, i) is .Some(event) {
+                    set_value(p, event.param_id.to_u64(), event.value)
+                }
+            }
+        }
+    }
+}
+
+// Audio ports: one stereo input and one stereo output
+
+@export("luup_ports_count")
+pub fn ports_count(plugin: std.ffi.Ptr<u8>, is_input: bool) -> u32 { 1 }
+
+@export("luup_ports_get")
+pub fn ports_get(
+    plugin: std.ffi.Ptr<u8>,
+    index: u32,
+    is_input: bool,
+    info: std.ffi.MutPtr<clap.AudioPortInfo>,
+) -> bool {
+    if index != 0 { return false }
+    provide { std.Unsafe } {
+        info.write(clap.AudioPortInfo {
+            id: 0,
+            name: [0; 256],
+            flags: clap.AUDIO_PORT_IS_MAIN,
+            channel_count: 2,
+            port_type: c"stereo".as_ptr(),
+            in_place_pair: 0,
+        })
+        let name = std.ffi.MutPtr.from_raw<u8>(info.byte_add(4).raw())
+        clap.write_text(name, clap.NAME_SIZE, if is_input { "Input" } else { "Output" })
+    }
+    true
+}
+
+// State: the parameters. The recording isn't saved.
+
+/// Moves all of the state through the scratch area, in as many steps as the stream needs.
+fn transfer(p: std.ffi.MutPtr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> bool needs { std.Unsafe, clap.Host } {
+    let done: u64 = 0
+    while done < STATE_SIZE {
+        let at = p.byte_add(AT_SCRATCH + done)
+        let n = clap.Host.stream_transfer(stream.read().transfer, stream, at, STATE_SIZE - done)
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+/// Tells the host that parameter values changed without it asking for that.
+fn announce_values(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, clap.Host } {
+    let word = std.ffi.MutPtr.from_raw<u64>(p.byte_add(AT_HOST).raw())
+    let host = std.ffi.Ptr.from_raw<clap.HostTable>(word.read())
+    let found = clap.Host.get_extension(host.read().get_extension, host, c"clap.params")
+    let .Some(ext) = found else { return }
+    let table = std.ffi.Ptr.from_raw<clap.HostParams>(ext.raw()).read()
+    clap.Host.params_rescan(table.rescan, host, clap.PARAM_RESCAN_VALUES)
+}
+
+@export("luup_state_save")
+pub fn state_save(plugin: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> bool {
+    provide { std.Unsafe } {
+        provide { clap.Host } {
+            let p = instance(plugin)
+            let head = std.ffi.MutPtr.from_raw<u32>(p.byte_add(AT_SCRATCH).raw())
+            head.write(STATE_MAGIC)
+            head.write_at(1, STATE_VERSION)
+            let saved = std.ffi.MutPtr.from_raw<f64>(p.byte_add(AT_SCRATCH + 8).raw())
+            for i in 0..luup.params.COUNT { saved.write_at(i, value(p, i)) }
+            transfer(p, stream)
+        }
+    }
+}
+
+@export("luup_state_load")
+pub fn state_load(plugin: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> bool {
+    provide { std.Unsafe } {
+        provide { clap.Host } {
+            let p = instance(plugin)
+            if !transfer(p, stream) { return false }
+            let head = std.ffi.MutPtr.from_raw<u32>(p.byte_add(AT_SCRATCH).raw())
+            if head.read() != STATE_MAGIC || head.read_at(1) != STATE_VERSION { return false }
+            let saved = std.ffi.MutPtr.from_raw<f64>(p.byte_add(AT_SCRATCH + 8).raw())
+            for i in 0..luup.params.COUNT { set_value(p, i, saved.read_at(i)) }
+            announce_values(p)
+            true
+        }
+    }
+}

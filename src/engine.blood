@@ -1,0 +1,226 @@
+/// The looper itself, with no knowledge of CLAP. It is driven one stereo frame at a time, so
+/// every decision lands on an exact sample whatever block size the host uses.
+///
+/// Pressing (`active` 0 -> 1) records into a free slot at once, while an older loop keeps playing
+/// until we know what the press means:
+/// - let go before the reset deadline: a reset. The take is dropped and the old loop fades out.
+/// - still held at the deadline: a new take. The old loop stops, and letting go loops the take.
+namespace luup.engine
+
+/// One slot plays, one fades out after a reset, and one is free to record.
+const SLOTS: u64 = 3
+
+/// Length of the declicking fade at a loop's seam, and the shortest fade-out.
+const SEAM_MS: f64 = 3.0
+
+@derive(Copy, Eq)
+pub enum Phase { Empty, Recording, Looping }
+
+@derive(Copy)
+pub struct Slot {
+    phase: Phase = .Empty
+    /// Loop length in frames.
+    len: u64 = 0
+    /// Frames on tape: `len`, then a few more that smooth the seam.
+    written: u64 = 0
+    pos: u64 = 0
+    first_pass: bool = true
+    /// Falls from 1 to 0 by `fade_step` a frame. A step of 0 means the slot isn't fading.
+    fade: f64 = 1.0
+    fade_step: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Engine {
+    /// `SLOTS` areas of `capacity + seam` interleaved stereo frames.
+    tape: std.ffi.MutPtr<f32>
+    /// The longest loop, in frames.
+    capacity: u64
+    seam: u64
+    sample_rate: f64
+    slots: [Slot; 3]
+    active: bool = false
+    recording: Option<u64> = .None
+    /// Frames since the press, and how many of them make it a take instead of a reset.
+    held: u64 = 0
+    deadline: u64 = 0
+    /// The press may still turn out to be a reset.
+    undecided: bool = false
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub deadline_ms: f64
+    pub release_ms: f64
+}
+
+/// `ms` in frames, rounded up: "less than `ms`" is then "fewer than this many frames".
+pub fn frames_of(ms: f64, sample_rate: f64) -> u64 {
+    let exact = ms * sample_rate / 1000.0
+    let whole = exact.to_u64()
+    if whole.to_f64() < exact { whole + 1 } else { whole }
+}
+
+fn seam_of(sample_rate: f64) -> u64 { std.num.max(frames_of(SEAM_MS, sample_rate), 1) }
+
+/// How many `f32`s the tape of `Engine.new` needs.
+pub fn tape_samples(capacity: u64, sample_rate: f64) -> u64 {
+    SLOTS * (capacity + seam_of(sample_rate)) * 2
+}
+
+pub fn Engine.new(tape: std.ffi.MutPtr<f32>, capacity: u64, sample_rate: f64) -> Engine {
+    Engine {
+        tape,
+        capacity,
+        seam: seam_of(sample_rate),
+        sample_rate,
+        slots: [Slot {}; 3],
+    }
+}
+
+/// Forgets every recording at once, without a fade.
+pub fn Engine.clear(mut e: Engine) {
+    e = Engine.new(e.tape, e.capacity, e.sample_rate)
+}
+
+/// Whether anything is being recorded or played.
+pub fn Engine.is_busy(e: Engine) -> bool {
+    for i in 0..SLOTS {
+        if e.slots[i].phase != Phase.Empty { return true }
+    }
+    false
+}
+
+/// Moves the `active` switch, taking effect on the next frame.
+pub fn Engine.set_active(mut e: Engine, on: bool, settings: Settings) {
+    if on == e.active { return }
+    e.active = on
+    if on {
+        let i = free_slot(e)
+        e.slots[i] = Slot { phase: .Recording }
+        e.recording = .Some(i)
+        e.held = 0
+        e.deadline = frames_of(settings.deadline_ms, e.sample_rate)
+        e.undecided = true
+        return
+    }
+    // Nothing is recording if the take already hit `capacity` and closed itself.
+    let .Some(i) = e.recording else { return }
+    if e.held < e.deadline || e.held == 0 {
+        e.slots[i] = Slot {}
+        e.recording = .None
+        e.undecided = false
+        fade_out_all(mut e, frames_of(settings.release_ms, e.sample_rate))
+    } else {
+        close_take(mut e, i)
+    }
+}
+
+/// An empty slot, or else the one that has faded the furthest.
+fn free_slot(e: Engine) -> u64 {
+    let best: u64 = 0
+    for i in 0..SLOTS {
+        if e.slots[i].phase == Phase.Empty { return i }
+        if e.slots[i].fade < e.slots[best].fade { best = i }
+    }
+    best
+}
+
+/// The recording becomes a loop that starts on the very next frame.
+fn close_take(mut e: Engine, i: u64) {
+    replace_old_loop(mut e)
+    e.slots[i].phase = .Looping
+    e.slots[i].len = e.held
+    e.recording = .None
+}
+
+/// The press has proved to be a new take, so the loop before it stops.
+fn replace_old_loop(mut e: Engine) {
+    if !e.undecided { return }
+    e.undecided = false
+    let step = 1.0 / e.seam.to_f64()
+    for i in 0..SLOTS {
+        if e.slots[i].phase == Phase.Looping && e.slots[i].fade_step == 0.0 {
+            e.slots[i].fade_step = step
+        }
+    }
+}
+
+/// Fades the playing loop over `frames`. A tail left by an earlier reset hurries up when that
+/// happens, so that a slot is always free for the next take.
+fn fade_out_all(mut e: Engine, frames: u64) {
+    let quick = 1.0 / e.seam.to_f64()
+    let step = 1.0 / std.num.max(frames, e.seam).to_f64()
+    let playing = false
+    for i in 0..SLOTS {
+        if e.slots[i].phase == Phase.Looping && e.slots[i].fade_step == 0.0 { playing = true }
+    }
+    if !playing { return }
+    for i in 0..SLOTS {
+        if e.slots[i].phase == Phase.Looping {
+            e.slots[i].fade_step = if e.slots[i].fade_step == 0.0 { step } else { quick }
+        }
+    }
+}
+
+/// Where slot `i` keeps frame `at`, as an index into the tape.
+fn tape_index(e: Engine, i: u64, at: u64) -> u64 { (i * (e.capacity + e.seam) + at) * 2 }
+
+fn record(e: Engine, i: u64, at: u64, left: f32, right: f32) needs { std.Unsafe } {
+    let k = tape_index(e, i, at)
+    e.tape.write_at(k, left)
+    e.tape.write_at(k + 1, right)
+}
+
+/// Takes one frame of input and returns one frame of loop, which never includes the live input.
+pub fn Engine.frame(mut e: Engine, left: f32, right: f32) -> (f32, f32) needs { std.Unsafe } {
+    if e.undecided && e.held >= e.deadline { replace_old_loop(mut e) }
+    if e.recording is .Some(i) {
+        if e.held == e.capacity {
+            close_take(mut e, i)
+        } else {
+            record(e, i, e.held, left, right)
+            e.held += 1
+            e.slots[i].written = e.held
+        }
+    }
+    let out_left: f32 = 0.0
+    let out_right: f32 = 0.0
+    for i in 0..SLOTS {
+        if e.slots[i].phase == Phase.Looping {
+            let s = e.slots[i]
+            let seam = std.num.min(e.seam, s.len)
+            // What was played just after the take continues its end across the seam.
+            if s.written < s.len + seam {
+                record(e, i, s.written, left, right)
+                s.written += 1
+            }
+            let k = tape_index(e, i, s.pos)
+            let l = e.tape.read_at(k)
+            let r = e.tape.read_at(k + 1)
+            if s.pos < seam {
+                let rise = ((s.pos.to_f64() + 0.5) / seam.to_f64()).to_f32()
+                l *= rise
+                r *= rise
+                // The first time round, the loop rises from silence.
+                if !s.first_pass {
+                    let after = tape_index(e, i, s.len + s.pos)
+                    l += e.tape.read_at(after) * (1.0 - rise)
+                    r += e.tape.read_at(after + 1) * (1.0 - rise)
+                }
+            }
+            // Smoothstep: gentle at both ends of the fade.
+            let gain = (s.fade * s.fade * (3.0 - 2.0 * s.fade)).to_f32()
+            out_left += l * gain
+            out_right += r * gain
+            s.pos += 1
+            if s.pos == s.len {
+                s.pos = 0
+                s.first_pass = false
+            }
+            s.fade -= s.fade_step
+            e.slots[i] = if s.fade <= 0.0 { Slot {} } else { s }
+        }
+    }
+    (out_left, out_right)
+}

@@ -1,0 +1,152 @@
+/// The parts of the CLAP 1.2 C ABI that Luup uses, laid out as in `include/clap`.
+namespace clap
+
+
+pub const PROCESS_ERROR: i32 = 0
+pub const PROCESS_CONTINUE: i32 = 1
+pub const PROCESS_CONTINUE_IF_NOT_QUIET: i32 = 2
+
+pub const EVENT_PARAM_VALUE: u16 = 5
+
+pub const PARAM_IS_STEPPED: u32 = 1
+pub const PARAM_IS_AUTOMATABLE: u32 = 32
+pub const PARAM_RESCAN_VALUES: u32 = 1
+pub const AUDIO_PORT_IS_MAIN: u32 = 1
+
+pub const NAME_SIZE: u64 = 256
+
+/// `clap_process_t`
+@repr(C) @derive(Copy)
+pub struct Process {
+    pub steady_time: i64
+    pub frames_count: u32
+    pub transport: std.ffi.Ptr<u8>
+    pub audio_inputs: std.ffi.Ptr<AudioBuffer>
+    pub audio_outputs: std.ffi.MutPtr<AudioBuffer>
+    pub audio_inputs_count: u32
+    pub audio_outputs_count: u32
+    pub in_events: std.ffi.Ptr<EventList>
+    pub out_events: std.ffi.Ptr<EventList>
+}
+
+/// `clap_audio_buffer_t`
+@repr(C) @derive(Copy)
+pub struct AudioBuffer {
+    pub data32: std.ffi.Ptr<std.ffi.MutPtr<f32>>
+    pub data64: std.ffi.Ptr<std.ffi.MutPtr<f64>>
+    pub channel_count: u32
+    pub latency: u32
+    pub constant_mask: u64
+}
+
+/// `clap_input_events_t`. The functions are kept as plain addresses for `Host` to call.
+@repr(C) @derive(Copy)
+pub struct EventList {
+    pub ctx: u64
+    pub size: u64
+    pub get: u64
+}
+
+/// `clap_istream_t` or `clap_ostream_t`
+@repr(C) @derive(Copy)
+pub struct Stream {
+    pub ctx: u64
+    pub transfer: u64
+}
+
+/// `clap_host_t`
+@repr(C) @derive(Copy)
+pub struct HostTable {
+    pub version: [u32; 3]
+    pub host_data: u64
+    pub name: u64
+    pub vendor: u64
+    pub url: u64
+    pub host_version: u64
+    pub get_extension: u64
+    pub request_restart: u64
+    pub request_process: u64
+    pub request_callback: u64
+}
+
+/// `clap_host_params_t`
+@repr(C) @derive(Copy)
+pub struct HostParams {
+    pub rescan: u64
+    pub clear: u64
+    pub request_flush: u64
+}
+
+/// `clap_event_header_t`
+@repr(C) @derive(Copy)
+pub struct EventHeader {
+    pub size: u32
+    pub time: u32
+    pub space_id: u16
+    pub kind: u16
+    pub flags: u32
+}
+
+/// `clap_event_param_value_t`
+@repr(C) @derive(Copy)
+pub struct ParamValue {
+    pub header: EventHeader
+    pub param_id: u32
+    pub cookie: u64
+    pub note_id: i32
+    pub port_index: i16
+    pub channel: i16
+    pub key: i16
+    pub value: f64
+}
+
+/// `clap_param_info_t`
+@repr(C) @derive(Copy)
+pub struct ParamInfo {
+    pub id: u32
+    pub flags: u32
+    pub cookie: u64
+    pub name: [u8; 256]
+    pub module: [u8; 1024]
+    pub min_value: f64
+    pub max_value: f64
+    pub default_value: f64
+}
+
+/// `clap_audio_port_info_t`
+@repr(C) @derive(Copy)
+pub struct AudioPortInfo {
+    pub id: u32
+    pub name: [u8; 256]
+    pub flags: u32
+    pub channel_count: u32
+    pub port_type: u64
+    pub in_place_pair: u32
+}
+
+/// Functions the host passes as pointers.
+pub extern service Host {
+    @indirect fn events_size(f: u64, list: std.ffi.Ptr<EventList>) -> u32
+    @indirect fn events_get(f: u64, list: std.ffi.Ptr<EventList>, index: u32) -> Option<std.ffi.Ptr<EventHeader>>
+    @indirect fn stream_transfer(f: u64, stream: std.ffi.Ptr<Stream>, data: std.ffi.MutPtr<u8>, size: u64) -> i64
+    @indirect fn get_extension(f: u64, host: std.ffi.Ptr<HostTable>, id: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>>
+    @indirect fn params_rescan(f: u64, host: std.ffi.Ptr<HostTable>, flags: u32)
+}
+
+/// Writes `text` and a NUL to `out`, cutting it to fit `size` bytes.
+pub fn write_text(out: std.ffi.MutPtr<u8>, size: u64, text: str) needs { std.Unsafe } {
+    if size == 0 { return }
+    let end = text.floor_char_boundary(std.num.min(text.len(), size - 1))
+    for i in 0..end { out.write_at(i, text.byte(i)) }
+    out.write_at(end, 0)
+}
+
+test "layouts match the C headers on 64-bit targets" {
+    assert std.mem.size_of<Process>() == 64
+    assert std.mem.size_of<AudioBuffer>() == 32
+    assert std.mem.size_of<HostTable>() == 88
+    assert std.mem.size_of<EventHeader>() == 16
+    assert std.mem.size_of<ParamValue>() == 56
+    assert std.mem.size_of<ParamInfo>() == 1320
+    assert std.mem.size_of<AudioPortInfo>() == 288
+}
