@@ -179,6 +179,29 @@ test "an empty take never loops, even without a deadline" {
     }
 }
 
+test "NaN and infinity are recorded as silence" {
+    provide { std.Unsafe, Heap } {
+        let e = fresh()
+        defer Heap.free(e.tape)
+        let zero: f32 = 0.0
+        let one: f32 = 1.0
+        e.set_active(true, SETTINGS)
+        let _ = run(mut e, 100, 1.0)
+        let _ = run(mut e, 1, zero / zero)
+        let _ = run(mut e, 1, one / zero)
+        let _ = run(mut e, 1, -one / zero)
+        let _ = run(mut e, 97, 1.0)
+        e.set_active(false, SETTINGS)
+        // Also in the frames after the take, which smooth the seam.
+        let _ = run(mut e, 3, zero / zero)
+        let out = run(mut e, 597, 1.0)
+        for x in out { assert x >= 0.0 && x <= 1.0001 }
+        assert out[96] == 1.0
+        for i in 97..100 { assert out[i] == 0.0 }
+        assert out[100] == 1.0
+    }
+}
+
 /// A small generator, since generated input can't reach tests that use C memory.
 @overflow(wrap)
 priv fn pick(mut state: u64, below: u64) -> u64 {

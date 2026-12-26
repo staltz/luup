@@ -168,8 +168,14 @@ fn tape_index(e: Engine, i: u64, at: u64) -> u64 { (i * (e.capacity + e.seam) + 
 
 fn record(e: Engine, i: u64, at: u64, left: f32, right: f32) needs { std.Unsafe } {
     let k = tape_index(e, i, at)
-    e.tape.write_at(k, left)
-    e.tape.write_at(k + 1, right)
+    e.tape.write_at(k, finite_or_silence(left))
+    e.tape.write_at(k + 1, finite_or_silence(right))
+}
+
+/// Keeps a broken sample from another plugin (NaN or infinity) from repeating with the loop.
+fn finite_or_silence(x: f32) -> f32 {
+    // Subtracting NaN or an infinity from itself gives NaN, which equals nothing.
+    if x - x == 0.0 { x } else { 0.0 }
 }
 
 /// Takes one frame of input and returns one frame of loop, which never includes the live input.
