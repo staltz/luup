@@ -1,8 +1,10 @@
 /// The CLAP plugin: tables of functions for the host, and the functions in them.
 ///
 /// Each instance is one C allocation, because a Blood call can't keep Blood memory after it
-/// returns. It holds, in this order, the `clap_plugin_t` the host sees, the parameter values,
-/// a scratch area for saving state, the address of the host, and the engine.
+/// returns. It starts with the `clap_plugin_t` the host sees.
+///
+/// Raw pointers stay in this file. The engine only runs inside `step`, on slices with checked
+/// bounds. If a check ever fails there, Blood ends that call and `process` plays silence.
 namespace luup.plugin
 
 const LONGEST_LOOP_SECONDS: f64 = 300.0
@@ -10,9 +12,18 @@ const LONGEST_LOOP_SECONDS: f64 = 300.0
 /// Byte offsets inside an instance.
 const AT_PLUGIN_DATA: u64 = 8
 const AT_PARAMS: u64 = 96
-const AT_SCRATCH: u64 = 128
-const AT_HOST: u64 = 160
-const AT_ENGINE: u64 = 192
+const AT_HOST: u64 = 120
+const AT_TAPE: u64 = 128
+const AT_TAPE_LEN: u64 = 136
+const AT_ENGINE: u64 = 144
+
+/// The most frames `step` gets at once.
+const CHUNK: u64 = 128
+
+/// What `step` returns. A call that a failed check ended returns 0.
+const STEP_FAILED: u32 = 0
+const STEP_IDLE: u32 = 1
+const STEP_BUSY: u32 = 2
 
 /// Word offsets inside the tables that `native/entry.c` makes room for.
 const FACTORY: u64 = 0
@@ -21,11 +32,6 @@ const FEATURES: u64 = 16
 const PARAMS: u64 = 24
 const AUDIO_PORTS: u64 = 32
 const STATE: u64 = 36
-
-/// "Luup" in ASCII, then the version of the state format.
-const STATE_MAGIC: u32 = 0x7075754C
-const STATE_VERSION: u32 = 1
-const STATE_SIZE: u64 = 32
 
 priv extern service C {
     fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "calloc"
@@ -77,10 +83,23 @@ priv extern service Exports {
     fn ports_count() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, bool) -> u32>
     @c_symbol("luup_ports_get")
     fn ports_get() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u32, bool, std.ffi.MutPtr<clap.AudioPortInfo>) -> bool>
+    @c_symbol("luup_step")
+    fn step() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, mut [f32], mut [f32]) -> u32>
     @c_symbol("luup_state_save")
     fn state_save() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Stream>) -> bool>
     @c_symbol("luup_state_load")
     fn state_load() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Stream>) -> bool>
+}
+
+/// `step`, called the way C would call it, so that a failed check ends there and not here.
+priv extern service Guarded {
+    @indirect fn step(
+        f: u64,
+        p: std.ffi.MutPtr<u8>,
+        tape: std.ffi.MutPtr<f32>,
+        tape_len: std.ffi.CSize,
+        mut block: [f32],
+    ) -> u32
 }
 
 // Entry
@@ -178,11 +197,11 @@ pub fn factory_create(
             Exports.get_extension().raw(),
             Exports.on_main_thread().raw(),
         ])
-        std.ffi.MutPtr.from_raw<u64>(p.byte_add(AT_HOST).raw()).write(host.raw())
+        word_at(p, AT_HOST).write(host.raw())
         for i in 0..luup.params.COUNT {
             if luup.params.find(i) is .Some(param) { set_value(p, i, param.default) }
         }
-        engine_at(p).write(luup.engine.Engine.new(std.ffi.MutPtr.null<f32>(), 0, 0.0))
+        engine_at(p).write(luup.engine.Engine.new(0, 0.0))
         .Some(std.ffi.Ptr.as_const(p))
     }
 }
@@ -193,6 +212,10 @@ pub fn factory_create(
 fn instance(plugin: std.ffi.Ptr<u8>) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
     let data = std.ffi.Ptr.from_raw<u64>(plugin.byte_add(AT_PLUGIN_DATA).raw())
     std.ffi.MutPtr.from_raw<u8>(data.read())
+}
+
+fn word_at(p: std.ffi.MutPtr<u8>, at: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(p.byte_add(at).raw())
 }
 
 fn engine_at(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<luup.engine.Engine> needs { std.Unsafe } {
@@ -211,13 +234,12 @@ fn set_value(p: std.ffi.MutPtr<u8>, id: u64, v: f64) needs { std.Unsafe } {
     if param.accept(v) is .Some(ok) { values_at(p).write_at(id, ok) }
 }
 
-/// Brings the engine's switch in line with the Active parameter.
-fn sync_active(p: std.ffi.MutPtr<u8>, mut e: luup.engine.Engine) needs { std.Unsafe } {
-    let settings = luup.engine.Settings {
+fn settings(p: std.ffi.MutPtr<u8>) -> luup.engine.Settings needs { std.Unsafe } {
+    luup.engine.Settings {
+        active: value(p, luup.params.ACTIVE) == 1.0,
         deadline_ms: value(p, luup.params.DEADLINE),
         release_ms: value(p, luup.params.RELEASE),
     }
-    e.set_active(value(p, luup.params.ACTIVE) == 1.0, settings)
 }
 
 // Plugin
@@ -229,13 +251,16 @@ pub fn init(plugin: std.ffi.Ptr<u8>) -> bool { true }
 pub fn destroy(plugin: std.ffi.Ptr<u8>) {
     provide { std.Unsafe, C } {
         let p = instance(plugin)
-        free_tape(engine_at(p).read())
+        free_tape(p)
         C.free(p)
     }
 }
 
-fn free_tape(e: luup.engine.Engine) needs { std.Unsafe, C } {
-    if !e.tape.is_null() { C.free(std.ffi.MutPtr.from_raw<u8>(e.tape.raw())) }
+fn free_tape(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, C } {
+    let tape = word_at(p, AT_TAPE).read()
+    word_at(p, AT_TAPE).write(0)
+    word_at(p, AT_TAPE_LEN).write(0)
+    if tape != 0 { C.free(std.ffi.MutPtr.from_raw<u8>(tape)) }
 }
 
 /// Sets aside the whole tape here, since the audio thread must not allocate. The system only
@@ -245,16 +270,18 @@ fn free_tape(e: luup.engine.Engine) needs { std.Unsafe, C } {
 pub fn activate(plugin: std.ffi.Ptr<u8>, sample_rate: f64, min_frames: u32, max_frames: u32) -> bool {
     if !(sample_rate >= 1000.0 && sample_rate <= 1000000.0) { return false }
     provide { std.Unsafe, C } {
-        let at = engine_at(instance(plugin))
-        let e = at.read()
-        if !e.tape.is_null() && e.sample_rate == sample_rate { return true }
+        let p = instance(plugin)
+        let has_tape = word_at(p, AT_TAPE).read() != 0
+        if has_tape && engine_at(p).read().rate() == sample_rate { return true }
         let capacity = (LONGEST_LOOP_SECONDS * sample_rate).to_u64()
-        let samples = luup.engine.tape_samples(capacity, sample_rate)
+        let e = luup.engine.Engine.new(capacity, sample_rate)
+        let samples = e.tape_samples()
         let tape = C.calloc(std.ffi.CSize.from_u64(samples), std.ffi.CSize.from_u64(4))
         let .Some(fresh) = tape else { return false }
-        free_tape(e)
-        let samples_at = std.ffi.MutPtr.from_raw<f32>(fresh.raw())
-        at.write(luup.engine.Engine.new(samples_at, capacity, sample_rate))
+        free_tape(p)
+        engine_at(p).write(e)
+        word_at(p, AT_TAPE).write(fresh.raw())
+        word_at(p, AT_TAPE_LEN).write(samples)
         true
     }
 }
@@ -271,11 +298,14 @@ pub fn stop_processing(plugin: std.ffi.Ptr<u8>) {}
 @export("luup_reset")
 pub fn reset(plugin: std.ffi.Ptr<u8>) {
     provide { std.Unsafe } {
-        let at = engine_at(instance(plugin))
-        let e = at.read()
-        e.clear()
-        at.write(e)
+        forget_recordings(instance(plugin))
     }
+}
+
+fn forget_recordings(p: std.ffi.MutPtr<u8>) needs { std.Unsafe } {
+    let e = engine_at(p).read()
+    e.clear()
+    engine_at(p).write(e)
 }
 
 @export("luup_on_main_thread")
@@ -293,18 +323,29 @@ fn channels(b: clap.AudioBuffer) -> Option<Channels> needs { std.Unsafe } {
     .Some(Channels { left, right })
 }
 
-/// Records the input and outputs only the loop, never the input. Parameter changes take effect on their own frame.
+/// Runs the engine on one block of interleaved stereo, which goes in as input and comes out as
+/// loop. If a check fails, C code would have read or written the wrong memory. Here the call ends
+/// with `STEP_FAILED` before that happens, and the engine stays as it was.
+@export("luup_step")
+pub fn step(p: std.ffi.MutPtr<u8>, mut tape: [f32], mut block: [f32]) -> u32 {
+    provide { std.Unsafe } {
+        let e = engine_at(p).read()
+        e.render(settings(p), mut tape, mut block)
+        engine_at(p).write(e)
+        if e.is_busy() { STEP_BUSY } else { STEP_IDLE }
+    }
+}
+
+/// Records the input and outputs only the loop, never the input. Parameter changes take effect on
+/// their own frame.
 @export("luup_process")
 pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32 {
     provide { std.Unsafe } {
-        provide { clap.Host } {
+        provide { clap.Host, Guarded, Exports } {
             let p = instance(plugin)
-            let at = engine_at(p)
             let b = block.read()
-            let e = at.read()
-            if e.tape.is_null() || b.audio_outputs_count == 0 || b.audio_outputs.is_null() {
-                return clap.PROCESS_ERROR
-            }
+            if word_at(p, AT_TAPE).read() == 0 { return clap.PROCESS_ERROR }
+            if b.audio_outputs_count == 0 || b.audio_outputs.is_null() { return clap.PROCESS_ERROR }
             let .Some(output) = channels(b.audio_outputs.read()) else { return clap.PROCESS_ERROR }
             let input: Option<Channels> = if b.audio_inputs_count == 0 || b.audio_inputs.is_null() {
                 .None
@@ -313,51 +354,70 @@ pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32
             }
 
             // Changes that came in outside of `process`: a flush, or loaded state.
-            sync_active(p, mut e)
+            let _ = render(p, input, output, 0, 0)
             let frames = b.frames_count.to_u64()
             let done: u64 = 0
-            let events = event_count(b.in_events)
-            for i in 0..events {
+            for i in 0..event_count(b.in_events) {
                 if param_event(b.in_events, i) is .Some(event) {
                     let until = std.num.min(event.header.time.to_u64(), frames)
                     if until > done {
-                        render(mut e, input, output, done, until)
+                        let _ = render(p, input, output, done, until)
                         done = until
                     }
                     set_value(p, event.param_id.to_u64(), event.value)
-                    sync_active(p, mut e)
+                    // Turning the switch on and off on the same frame still counts.
+                    let _ = render(p, input, output, done, done)
                 }
             }
-            render(mut e, input, output, done, frames)
+            let busy = render(p, input, output, done, frames)
 
             // The output is never marked constant.
             let first = b.audio_outputs.read()
             first.constant_mask = 0
             b.audio_outputs.write(first)
-            at.write(e)
-            if e.is_busy() { clap.PROCESS_CONTINUE } else { clap.PROCESS_CONTINUE_IF_NOT_QUIET }
+            if busy { clap.PROCESS_CONTINUE } else { clap.PROCESS_CONTINUE_IF_NOT_QUIET }
         }
     }
 }
 
-/// Reads both inputs before writing, because the host may use the same buffers for the output.
+/// Renders frames `from` to `to` of the host's block, and returns whether the engine is busy.
+/// With no frames it still brings the engine up to date with the parameters.
+///
+/// The frames go through a buffer of our own, because the host may use the same memory for input
+/// and output.
 fn render(
-    mut e: luup.engine.Engine,
+    p: std.ffi.MutPtr<u8>,
     input: Option<Channels>,
     output: Channels,
     from: u64,
     to: u64,
-) needs { std.Unsafe } {
-    for i in from..to {
-        let left: f32 = 0.0
-        let right: f32 = 0.0
-        if input is .Some(c) {
-            left = c.left.read_at(i)
-            right = c.right.read_at(i)
+) -> bool needs { std.Unsafe, Guarded, Exports } {
+    let block: [f32; 256] = [0.0; 256]
+    loop (at: u64 = from) {
+        let n = std.num.min(to - at, CHUNK)
+        for i in 0..n {
+            block[i * 2] = if input is .Some(c) { c.left.read_at(at + i) } else { 0.0 }
+            block[i * 2 + 1] = if input is .Some(c) { c.right.read_at(at + i) } else { 0.0 }
         }
-        let (loop_left, loop_right) = e.frame(left, right)
-        output.left.write_at(i, loop_left)
-        output.right.write_at(i, loop_right)
+        let result = Guarded.step(
+            Exports.step().raw(),
+            p,
+            std.ffi.MutPtr.from_raw<f32>(word_at(p, AT_TAPE).read()),
+            std.ffi.CSize.from_u64(word_at(p, AT_TAPE_LEN).read()),
+            mut block[0..n * 2],
+        )
+        if result == STEP_FAILED {
+            // The buffer may hold live input or half a result. Silence is safe, and so is starting
+            // over with an empty tape.
+            for i in 0..n * 2 { block[i] = 0.0 }
+            forget_recordings(p)
+        }
+        for i in 0..n {
+            output.left.write_at(at + i, block[i * 2])
+            output.right.write_at(at + i, block[i * 2 + 1])
+        }
+        if at + n >= to { break result == STEP_BUSY }
+        continue(at + n)
     }
 }
 
@@ -374,6 +434,8 @@ fn param_event(
     let .Some(header) = clap.Host.events_get(list.read().get, list, i) else { return .None }
     let h = header.read()
     if h.space_id != 0 || h.kind != clap.EVENT_PARAM_VALUE { return .None }
+    // Too short to hold the fields read below.
+    if h.size.to_u64() < std.mem.size_of<clap.ParamValue>() { return .None }
     .Some(std.ffi.Ptr.from_raw<clap.ParamValue>(header.raw()).read())
 }
 
@@ -406,14 +468,12 @@ pub fn params_info(plugin: std.ffi.Ptr<u8>, index: u32, info: std.ffi.MutPtr<cla
             id: index,
             flags: clap.PARAM_IS_AUTOMATABLE | stepped,
             cookie: 0,
-            name: [0; 256],
+            name: clap.name(param.name),
             module: [0; 1024],
             min_value: 0.0,
             max_value: param.max,
             default_value: param.default,
         })
-        // `name` follows two 32-bit numbers and a pointer.
-        clap.write_text(std.ffi.MutPtr.from_raw<u8>(info.byte_add(16).raw()), clap.NAME_SIZE, param.name)
     }
     true
 }
@@ -486,40 +546,31 @@ pub fn ports_get(
     provide { std.Unsafe } {
         info.write(clap.AudioPortInfo {
             id: 0,
-            name: [0; 256],
+            name: clap.name(if is_input { "Input" } else { "Output" }),
             flags: clap.AUDIO_PORT_IS_MAIN,
             channel_count: 2,
             port_type: c"stereo".as_ptr(),
             in_place_pair: 0,
         })
-        let name = std.ffi.MutPtr.from_raw<u8>(info.byte_add(4).raw())
-        clap.write_text(name, clap.NAME_SIZE, if is_input { "Input" } else { "Output" })
     }
     true
 }
 
 // State: the parameters. The recording isn't saved.
 
-/// Moves all of the state through the scratch area, in as many steps as the stream needs.
-fn transfer(p: std.ffi.MutPtr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> bool needs { std.Unsafe, clap.Host } {
-    let done: u64 = 0
-    while done < STATE_SIZE {
-        let at = p.byte_add(AT_SCRATCH + done)
-        let n = clap.Host.stream_transfer(stream.read().transfer, stream, at, STATE_SIZE - done)
-        if n <= 0 { return false }
-        done += n.to_u64()
-    }
-    true
-}
-
 /// Tells the host that parameter values changed without it asking for that.
 fn announce_values(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, clap.Host } {
-    let word = std.ffi.MutPtr.from_raw<u64>(p.byte_add(AT_HOST).raw())
-    let host = std.ffi.Ptr.from_raw<clap.HostTable>(word.read())
+    let host = std.ffi.Ptr.from_raw<clap.HostTable>(word_at(p, AT_HOST).read())
     let found = clap.Host.get_extension(host.read().get_extension, host, c"clap.params")
     let .Some(ext) = found else { return }
     let table = std.ffi.Ptr.from_raw<clap.HostParams>(ext.raw()).read()
-    clap.Host.params_rescan(table.rescan, host, clap.PARAM_RESCAN_VALUES)
+    if table.rescan != 0 { clap.Host.params_rescan(table.rescan, host, clap.PARAM_RESCAN_VALUES) }
+}
+
+/// The bytes left after the host moved `n` of `left`, unless it failed or claims too many.
+fn left_after(left: u64, n: i64) -> Option<u64> {
+    if n <= 0 || n.to_u64() > left { return .None }
+    .Some(left - n.to_u64())
 }
 
 @export("luup_state_save")
@@ -527,12 +578,15 @@ pub fn state_save(plugin: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> 
     provide { std.Unsafe } {
         provide { clap.Host } {
             let p = instance(plugin)
-            let head = std.ffi.MutPtr.from_raw<u32>(p.byte_add(AT_SCRATCH).raw())
-            head.write(STATE_MAGIC)
-            head.write_at(1, STATE_VERSION)
-            let saved = std.ffi.MutPtr.from_raw<f64>(p.byte_add(AT_SCRATCH + 8).raw())
-            for i in 0..luup.params.COUNT { saved.write_at(i, value(p, i)) }
-            transfer(p, stream)
+            let bytes = luup.state.encode([value(p, 0), value(p, 1), value(p, 2)])
+            let left = luup.state.SIZE
+            while left > 0 {
+                let rest = bytes[luup.state.SIZE - left..]
+                let n = clap.Host.stream_write(stream.read().transfer, stream, rest)
+                let .Some(now) = left_after(left, n) else { return false }
+                left = now
+            }
+            true
         }
     }
 }
@@ -541,14 +595,32 @@ pub fn state_save(plugin: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> 
 pub fn state_load(plugin: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<clap.Stream>) -> bool {
     provide { std.Unsafe } {
         provide { clap.Host } {
+            let bytes: [u8; 32] = [0; 32]
+            let left = luup.state.SIZE
+            while left > 0 {
+                let from = luup.state.SIZE - left
+                let n = clap.Host.stream_read(stream.read().transfer, stream, mut bytes[from..])
+                let .Some(now) = left_after(left, n) else { return false }
+                left = now
+            }
+            let .Some(values) = luup.state.decode(bytes) else { return false }
             let p = instance(plugin)
-            if !transfer(p, stream) { return false }
-            let head = std.ffi.MutPtr.from_raw<u32>(p.byte_add(AT_SCRATCH).raw())
-            if head.read() != STATE_MAGIC || head.read_at(1) != STATE_VERSION { return false }
-            let saved = std.ffi.MutPtr.from_raw<f64>(p.byte_add(AT_SCRATCH + 8).raw())
-            for i in 0..luup.params.COUNT { set_value(p, i, saved.read_at(i)) }
+            for i in 0..luup.params.COUNT { set_value(p, i, values[i]) }
             announce_values(p)
             true
         }
     }
+}
+
+test "the parts of an instance don't overlap" {
+    assert AT_PARAMS == 12 * 8
+    assert AT_HOST == AT_PARAMS + luup.params.COUNT * 8
+    assert AT_TAPE == AT_HOST + 8 && AT_TAPE_LEN == AT_TAPE + 8 && AT_ENGINE == AT_TAPE_LEN + 8
+    assert std.mem.align_of<luup.engine.Engine>() <= 8
+}
+
+test "a host can't claim more bytes than were asked for" {
+    assert left_after(10, 4) == .Some(6)
+    assert left_after(10, 10) == .Some(0)
+    assert left_after(10, 11).is_none() && left_after(10, 0).is_none() && left_after(10, -1).is_none()
 }

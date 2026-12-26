@@ -1,0 +1,50 @@
+/// The saved form of the parameters: "Luup", a version, then the three values, little-endian.
+namespace luup.state
+
+pub const SIZE: u64 = 32
+const MAGIC: u32 = 0x7075754C
+const VERSION: u32 = 1
+
+pub fn encode(values: [f64; 3]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let head = MAGIC.to_u64() | (VERSION.to_u64() << 32)
+    put(mut out, 0, head)
+    for i in 0..luup.params.COUNT { put(mut out, 8 + i * 8, values[i].to_bits()) }
+    out
+}
+
+fn put(mut out: [u8], at: u64, word: u64) {
+    for i in 0..8 { out[at + i] = (word >> (i * 8)).to_u8() }
+}
+
+/// The values in `bytes`, brought within range. All or nothing: `None` if any part is unusable.
+pub fn decode(bytes: [u8]) -> Option<[f64; 3]> {
+    if bytes.len() != SIZE { return .None }
+    if std.bytes.load_u32_le(bytes, 0) != MAGIC { return .None }
+    if std.bytes.load_u32_le(bytes, 4) != VERSION { return .None }
+    let values: [f64; 3] = [0.0; 3]
+    for i in 0..luup.params.COUNT {
+        let .Some(param) = luup.params.find(i) else { return .None }
+        let raw = std.f64.from_bits(std.bytes.load_u64_le(bytes, 8 + i * 8))
+        let .Some(ok) = param.accept(raw) else { return .None }
+        values[i] = ok
+    }
+    .Some(values)
+}
+
+test "values survive a round trip" {
+    let .Some(back) = decode(encode([1.0, 222.5, 10000.0])) else { fail std.NotFound {} }
+    assert back == [1.0, 222.5, 10000.0]
+}
+
+test "damaged state is refused or in range" (seed: u64, mut random: std.Tape) {
+    let bytes = encode([0.0, 150.0, 500.0])
+    for _ in 0..1 + random.pick(6) { bytes[random.pick(32)] = random.pick(256).to_u8() }
+    if decode(bytes) is .Some(v) {
+        assert v[0] == 0.0 || v[0] == 1.0
+        assert v[1] >= 0.0 && v[1] <= 1000.0
+        assert v[2] >= 0.0 && v[2] <= 10000.0
+    }
+    assert decode(bytes[0..random.pick(32)]).is_none()
+    assert decode(encode([0.0, std.f64.NAN, 500.0])).is_none()
+}

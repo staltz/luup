@@ -1,232 +1,250 @@
 namespace luup.engine
 
-// 1 kHz makes a frame a millisecond. The seam is then 3 frames.
-const RATE: f64 = 1000.0
-const CAPACITY: u64 = 1000
-const SETTINGS: Settings = Settings { deadline_ms: 150.0, release_ms: 100.0 }
-
-priv extern service Heap {
-    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<f32> = "calloc"
-    fn free(p: std.ffi.MutPtr<f32>) = "free"
+/// An engine with its tape and controls. At 1 kHz a frame is a millisecond, and the seam 3 frames.
+struct Rig {
+    e: Engine
+    tape: Vec<f32>
+    settings: Settings
 }
 
-/// An engine whose tape the test frees.
-priv fn fresh() -> Engine needs { Heap } {
-    let samples = tape_samples(CAPACITY, RATE)
-    let tape = Heap.calloc(std.ffi.CSize.from_u64(samples), std.ffi.CSize.from_u64(4))
-    Engine.new(tape, CAPACITY, RATE)
+priv fn rig(capacity: u64, rate: f64, deadline_ms: f64, release_ms: f64) -> Rig {
+    let e = Engine.new(capacity, rate)
+    Rig {
+        e,
+        tape: Vec.filled<f32>(e.tape_samples(), 0.0),
+        settings: Settings { active: false, deadline_ms, release_ms },
+    }
 }
 
-/// Feeds `n` frames of the constant `x` and returns the left output.
-priv fn run(mut e: Engine, n: u64, x: f32) -> Vec<f32> needs { std.Unsafe } {
+priv fn usual() -> Rig { rig(1000, 1000.0, 150.0, 100.0) }
+
+/// Renders `input` on both channels, the right one negated, and returns the left output.
+priv fn feed(mut r: Rig, active: bool, input: [f32]) -> Vec<f32> {
+    r.settings.active = active
+    let block: Vec<f32> = []
+    for x in input {
+        block.push(x)
+        block.push(-x)
+    }
+    r.e.render(r.settings, mut r.tape, mut block)
     let out: Vec<f32> = []
-    for _ in 0..n {
-        let (l, _) = e.frame(x, x)
-        out.push(l)
+    for i in 0..input.len() {
+        assert block[i * 2 + 1] == -block[i * 2]
+        out.push(block[i * 2])
     }
     out
 }
 
-/// Feeds the ramp `from, from + 1, ..` for `n` frames.
-priv fn ramp(mut e: Engine, n: u64, from: u64) -> Vec<f32> needs { std.Unsafe } {
-    let out: Vec<f32> = []
-    for i in 0..n {
-        let x = (from + i).to_f32()
-        let (l, r) = e.frame(x, -x)
-        assert r == -l
-        out.push(l)
-    }
-    out
+/// Renders `n` frames of the constant `x`.
+priv fn run(mut r: Rig, active: bool, n: u64, x: f32) -> Vec<f32> {
+    let input = Vec.filled<f32>(n, x)
+    feed(mut r, active, input)
 }
 
-priv fn silent(xs: Vec<f32>) -> bool {
+/// Renders `from, from + 1, ..` for `n` frames.
+priv fn ramp(mut r: Rig, active: bool, n: u64, from: u64) -> Vec<f32> {
+    let input: Vec<f32> = []
+    for i in 0..n { input.push((from + i).to_f32()) }
+    feed(mut r, active, input)
+}
+
+priv fn silent(xs: [f32]) -> bool {
     for x in xs { if x != 0.0 { return false } }
     true
 }
 
+/// Whether every value is `want`, give or take rounding.
+priv fn all_near(xs: [f32], want: f32) -> bool {
+    for x in xs { if !((x - want).abs() < 0.0001) { return false } }
+    true
+}
+
 test "a take loops from the very next frame, with its exact length" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        assert silent(ramp(mut e, 200, 1000))
-        e.set_active(false, SETTINGS)
-        let out = ramp(mut e, 600, 1200)
-        // The first frame already sounds, halfway up the first step of the 3-frame seam.
-        assert out[0] > 0.0
-        for i in 3..200 {
-            assert out[i] == (1000 + i).to_f32()
-            assert out[200 + i] == out[i]
-            assert out[400 + i] == out[i]
-        }
+    let r = usual()
+    assert silent(ramp(mut r, true, 200, 1000))
+    let out = ramp(mut r, false, 600, 1200)
+    assert out[0] > 0.0
+    for i in 3..200 {
+        assert out[i] == (1000 + i).to_f32()
+        assert out[200 + i] == out[i]
+        assert out[400 + i] == out[i]
     }
 }
 
 test "the seam has no jump" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 200, 0.5)
-        e.set_active(false, SETTINGS)
-        let out = run(mut e, 1000, 0.5)
-        for i in 3..1000 { assert (out[i] - 0.5).abs() < 0.0001 }
-    }
+    let r = usual()
+    let _ = run(mut r, true, 200, 0.5)
+    let out = run(mut r, false, 1000, 0.5)
+    assert all_near(out[3..], 0.5)
 }
 
 test "the deadline itself is a take, one frame less is a reset" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 149, 1.0)
-        e.set_active(false, SETTINGS)
-        assert !e.is_busy()
-        assert silent(run(mut e, 500, 1.0))
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 150, 1.0)
-        e.set_active(false, SETTINGS)
-        assert run(mut e, 10, 1.0)[9] == 1.0
-    }
+    let r = usual()
+    let _ = run(mut r, true, 149, 1.0)
+    assert silent(run(mut r, false, 500, 1.0))
+    assert !r.e.is_busy()
+    let _ = run(mut r, true, 150, 1.0)
+    assert run(mut r, false, 10, 1.0)[9] == 1.0
 }
 
 test "a reset fades the loop out over the release time, then stays silent" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 200, 1.0)
-        e.set_active(false, SETTINGS)
-        let _ = run(mut e, 300, 1.0)
-        e.set_active(true, SETTINGS)
-        // The loop still plays while the press could be either.
-        for x in run(mut e, 50, 1.0) { assert (x - 1.0).abs() < 0.0001 }
-        e.set_active(false, SETTINGS)
-        let out = run(mut e, 100, 1.0)
-        for i in 1..100 { assert out[i] < out[i - 1] + 0.0001 }
-        assert (out[50] - 0.5).abs() < 0.02
-        assert out[98] > 0.0
-        assert run(mut e, 1, 1.0)[0] < 0.0001
-        assert silent(run(mut e, 500, 1.0))
-        assert !e.is_busy()
-    }
+    let r = usual()
+    let _ = run(mut r, true, 200, 1.0)
+    let _ = run(mut r, false, 300, 1.0)
+    // The loop still plays while the press could be either.
+    assert all_near(run(mut r, true, 50, 1.0), 1.0)
+    let out = run(mut r, false, 100, 1.0)
+    for i in 1..100 { assert out[i] < out[i - 1] + 0.0001 }
+    assert (out[50] - 0.5).abs() < 0.02
+    assert out[98] > 0.0
+    assert run(mut r, false, 1, 1.0)[0] < 0.0001
+    assert silent(run(mut r, false, 500, 1.0))
+    assert !r.e.is_busy()
 }
 
 test "holding past the deadline replaces the loop" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 200, 1.0)
-        e.set_active(false, SETTINGS)
-        let _ = run(mut e, 300, 1.0)
-        e.set_active(true, SETTINGS)
-        let out = run(mut e, 250, 2.0)
-        assert (out[149] - 1.0).abs() < 0.0001
-        for i in 154..250 { assert out[i] == 0.0 }
-        e.set_active(false, SETTINGS)
-        let next = run(mut e, 600, 2.0)
-        for i in 3..600 { assert (next[i] - 2.0).abs() < 0.0001 }
-    }
+    let r = usual()
+    let _ = run(mut r, true, 200, 1.0)
+    let _ = run(mut r, false, 300, 1.0)
+    let out = run(mut r, true, 250, 2.0)
+    assert (out[149] - 1.0).abs() < 0.0001
+    assert silent(out[154..])
+    let next = run(mut r, false, 600, 2.0)
+    assert all_near(next[3..], 2.0)
 }
 
 test "a new take records cleanly while a reset loop still fades" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        let slow = Settings { deadline_ms: 150.0, release_ms: 900.0 }
-        e.set_active(true, slow)
-        let _ = run(mut e, 200, 1.0)
-        e.set_active(false, slow)
-        let _ = run(mut e, 50, 1.0)
-        e.set_active(true, slow)
-        let _ = run(mut e, 20, 1.0)
-        e.set_active(false, slow)
-        let _ = run(mut e, 10, 1.0)
-        e.set_active(true, slow)
-        let _ = run(mut e, 200, 4.0)
-        e.set_active(false, slow)
-        let out = run(mut e, 1000, 4.0)
-        assert out[3] > 4.5
-        assert out[999] == 4.0
-    }
+    let r = rig(1000, 1000.0, 150.0, 900.0)
+    let _ = run(mut r, true, 200, 1.0)
+    let _ = run(mut r, false, 50, 1.0)
+    let _ = run(mut r, true, 20, 1.0)
+    let _ = run(mut r, false, 10, 1.0)
+    let _ = run(mut r, true, 200, 4.0)
+    let out = run(mut r, false, 1000, 4.0)
+    assert out[3] > 4.5
+    assert out[999] == 4.0
 }
 
 test "a take that fills the tape starts looping by itself" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        e.set_active(true, SETTINGS)
-        assert silent(run(mut e, CAPACITY, 1.0))
-        assert run(mut e, 10, 1.0)[9] == 1.0
-        e.set_active(false, SETTINGS)
-        assert run(mut e, 10, 1.0)[9] == 1.0
-    }
+    let r = usual()
+    assert silent(run(mut r, true, 1000, 1.0))
+    assert run(mut r, true, 10, 1.0)[9] == 1.0
+    assert run(mut r, false, 10, 1.0)[9] == 1.0
 }
 
 test "an empty take never loops, even without a deadline" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        let none = Settings { deadline_ms: 0.0, release_ms: 0.0 }
-        e.set_active(true, none)
-        e.set_active(false, none)
-        assert !e.is_busy()
-        e.set_active(true, none)
-        let _ = run(mut e, 1, 1.0)
-        e.set_active(false, none)
-        assert run(mut e, 10, 1.0)[9] == 1.0
-    }
+    let r = rig(1000, 1000.0, 0.0, 0.0)
+    let _ = run(mut r, true, 0, 1.0)
+    let _ = run(mut r, false, 0, 1.0)
+    assert !r.e.is_busy()
+    let _ = run(mut r, true, 1, 1.0)
+    assert run(mut r, false, 10, 1.0)[9] == 1.0
 }
 
 test "NaN and infinity are recorded as silence" {
-    provide { std.Unsafe, Heap } {
-        let e = fresh()
-        defer Heap.free(e.tape)
-        let zero: f32 = 0.0
-        let one: f32 = 1.0
-        e.set_active(true, SETTINGS)
-        let _ = run(mut e, 100, 1.0)
-        let _ = run(mut e, 1, zero / zero)
-        let _ = run(mut e, 1, one / zero)
-        let _ = run(mut e, 1, -one / zero)
-        let _ = run(mut e, 97, 1.0)
-        e.set_active(false, SETTINGS)
-        // Also in the frames after the take, which smooth the seam.
-        let _ = run(mut e, 3, zero / zero)
-        let out = run(mut e, 597, 1.0)
-        for x in out { assert x >= 0.0 && x <= 1.0001 }
-        assert out[96] == 1.0
-        for i in 97..100 { assert out[i] == 0.0 }
-        assert out[100] == 1.0
-    }
+    let r = usual()
+    let inf: f32 = std.f32.NAN
+    let big: f32 = 1.0
+    let zero: f32 = 0.0
+    let _ = run(mut r, true, 100, 1.0)
+    let _ = feed(mut r, true, [inf, big / zero, -big / zero])
+    let _ = run(mut r, true, 97, 1.0)
+    // Also in the frames after the take, which smooth the seam.
+    let _ = run(mut r, false, 3, inf)
+    let out = run(mut r, false, 597, 1.0)
+    for x in out { assert x >= 0.0 && x <= 1.0001 }
+    assert out[96] == 1.0
+    assert silent(out[97..100])
+    assert out[100] == 1.0
 }
 
-/// A small generator, since generated input can't reach tests that use C memory.
-@overflow(wrap)
-priv fn pick(mut state: u64, below: u64) -> u64 {
-    state = state * 6364136223846793005 + 1442695040888963407
-    (state >> 33) % below
+priv fn power_of_two(t: u64) -> u64 {
+    let one: u64 = 1
+    one << t
 }
 
-test "random presses never write outside the tape" {
-    provide { std.Unsafe, Heap } {
-        for seed in 0..50 {
-            let e = fresh()
-            defer Heap.free(e.tape)
-            let state = seed
-            for turn in 0..40 {
-                let settings = Settings {
-                    deadline_ms: pick(mut state, 300).to_f64(),
-                    release_ms: pick(mut state, 900).to_f64(),
-                }
-                e.set_active(turn % 2 == 0, settings)
-                for x in run(mut e, pick(mut state, 400), 1.0) { assert x >= 0.0 && x < 3.1 }
-                for i in 0..SLOTS {
-                    assert e.slots[i].written <= CAPACITY + e.seam
-                    assert e.slots[i].phase == Phase.Empty || e.slots[i].len <= CAPACITY
-                }
-            }
+/// The input at frame `t`. The average of two of these is never a third one, so the smoothed
+/// frame at the seam can't pass for a frame of the recording.
+priv fn sample(t: u64) -> f32 { power_of_two(t).to_f32() }
+
+/// Plays the bits of `pattern` as the switch, one bit a frame, on a tiny engine: a tape of 6
+/// frames, a deadline and a release of 2, and a seam of 1. Then checks where it settles, against
+/// rules written down without looking at the engine's states.
+priv fn settles_right(pattern: u64, bits: u64) -> bool {
+    let r = rig(6, 100.0, 20.0, 20.0)
+    let press: u64 = 0
+    let on = false
+    // The loop that should be left: where in the input it starts, and its length. 0 is none.
+    let start: u64 = 0
+    let len: u64 = 0
+    for t in 0..bits {
+        let now = (pattern >> t) & 1 == 1
+        if now && !on { press = t }
+        if on && !now {
+            let held = t - press
+            len = if held < 2 { 0 } else { std.num.min(held, 6) }
+            start = press
+        }
+        on = now
+        for x in run(mut r, now, 1, sample(t)) {
+            if !(x >= 0.0 && x < 10000.0) { return false }
         }
     }
+    if on {
+        let held = bits - press
+        len = if held < 2 { 0 } else { std.num.min(held, 6) }
+        start = press
+    }
+    // Long enough for every fade to end.
+    let _ = run(mut r, false, 12, 0.0)
+    let out = run(mut r, false, 24, 0.0)
+    if len == 0 { return silent(out) && !r.e.is_busy() }
+    for i in 0..24 - len { if out[i] != out[i + len] { return false } }
+    // The right frames follow each other, wherever in the loop we are. The first is in the seam.
+    for i in 0..len {
+        let matches = true
+        for k in 1..len { if out[i + k] != sample(start + k) { matches = false } }
+        if matches { return true }
+    }
+    false
+}
+
+test "every way to flip the switch over 12 frames ends in the right loop or in silence" {
+    let wrong: u64 = 0
+    for pattern in 0..4096 { if !settles_right(pattern, 12) { wrong += 1 } }
+    assert wrong == 0
+}
+
+test "block sizes don't change a single sample" (seed: u64, mut random: std.Tape) {
+    let deadline = random.pick(60).to_f64()
+    let release = random.pick(90).to_f64()
+    let whole = rig(100, 1000.0, deadline, release)
+    let split = rig(100, 1000.0, deadline, release)
+    let on = false
+    let from: u64 = 1
+    for _ in 0..8 {
+        on = !on
+        let n = random.pick(130)
+        let a = ramp(mut whole, on, n, from)
+        let cut = random.pick(n + 1)
+        let b = ramp(mut split, on, cut, from)
+        for x in ramp(mut split, on, n - cut, from + cut) { b.push(x) }
+        assert a == b
+        from += n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_without_heap(mut r: Rig, mut block: [f32]) {
+    r.e.render(r.settings, mut r.tape, mut block)
+}
+
+test "rendering never allocates" {
+    let r = usual()
+    let block = Vec.filled<f32>(400, 1.0)
+    for on in [true, false, true, false] {
+        r.settings.active = on
+        render_without_heap(mut r, mut block)
+    }
+    assert r.e.is_busy()
 }

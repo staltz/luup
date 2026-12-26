@@ -27,5 +27,9 @@ For macOS 15+ on Apple silicon, with Blood 0.0.24 and the Xcode Command Line Too
 blood test
 ```
 
-`src/engine.blood` is the looper, `src/params.blood` the parameters, and `src/clap.blood` and
-`src/plugin.blood` the CLAP side. `native/entry.c` holds the one struct that Blood can't export.
+- `src/engine.blood`: the looper. It has no raw pointers, so Blood checks every access to the tape.
+- `src/plugin.blood`, `src/clap.blood`: the CLAP side, where the raw pointers are. The engine runs
+  inside one guarded call. If a check in it ever fails, Luup drops its recordings and plays silence
+  instead of crashing the host.
+- `src/params.blood`, `src/state.blood`: the parameters and how they're saved.
+- `native/entry.c`: the one struct that Blood can't export.

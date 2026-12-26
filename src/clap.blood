@@ -13,8 +13,6 @@ pub const PARAM_IS_AUTOMATABLE: u32 = 32
 pub const PARAM_RESCAN_VALUES: u32 = 1
 pub const AUDIO_PORT_IS_MAIN: u32 = 1
 
-pub const NAME_SIZE: u64 = 256
-
 /// `clap_process_t`
 @repr(C) @derive(Copy)
 pub struct Process {
@@ -128,9 +126,17 @@ pub struct AudioPortInfo {
 pub extern service Host {
     @indirect fn events_size(f: u64, list: std.ffi.Ptr<EventList>) -> u32
     @indirect fn events_get(f: u64, list: std.ffi.Ptr<EventList>, index: u32) -> Option<std.ffi.Ptr<EventHeader>>
-    @indirect fn stream_transfer(f: u64, stream: std.ffi.Ptr<Stream>, data: std.ffi.MutPtr<u8>, size: u64) -> i64
+    @indirect fn stream_read(f: u64, stream: std.ffi.Ptr<Stream>, mut data: [u8]) -> i64
+    @indirect fn stream_write(f: u64, stream: std.ffi.Ptr<Stream>, data: [u8]) -> i64
     @indirect fn get_extension(f: u64, host: std.ffi.Ptr<HostTable>, id: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>>
     @indirect fn params_rescan(f: u64, host: std.ffi.Ptr<HostTable>, flags: u32)
+}
+
+/// `text` as a C name, padded with NULs.
+pub fn name(text: str) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for i in 0..std.num.min(text.len(), 255) { out[i] = text.byte(i) }
+    out
 }
 
 /// Writes `text` and a NUL to `out`, cutting it to fit `size` bytes.
