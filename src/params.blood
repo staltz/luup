@@ -1,4 +1,3 @@
-/// The three parameters: their ranges, and how a host shows and reads them.
 namespace luup.params
 
 pub const ACTIVE: u64 = 0
@@ -10,11 +9,9 @@ pub struct Param {
     pub name: str
     pub max: f64
     pub default: f64
-    /// On or off, rather than milliseconds.
     pub is_switch: bool = false
 }
 
-/// Parameter `id`, if there is one. All of them start at 0.
 pub fn find(id: u64) -> Option<Param> {
     match id {
         ACTIVE => .Some(Param { name: "Active", max: 1.0, default: 0.0, is_switch: true })
@@ -24,7 +21,6 @@ pub fn find(id: u64) -> Option<Param> {
     }
 }
 
-/// `value` as the parameter can hold it. `None` for a value that isn't a number.
 pub fn Param.accept(p: Param, value: f64) -> Option<f64> {
     if value.is_nan() { return .None }
     if p.is_switch { return .Some(if value >= 0.5 { 1.0 } else { 0.0 }) }
@@ -42,7 +38,6 @@ pub fn Param.show(p: Param, value: f64) -> str {
     if rest < 10 { "$whole.0$rest ms" } else { "$whole.$rest ms" }
 }
 
-/// Reads `On`, `Off`, `150`, `150 ms` or `1.5 s`.
 pub fn Param.parse(p: Param, text: str) -> Option<f64> {
     let t = text.trim()
     if p.is_switch {

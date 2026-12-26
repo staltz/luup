@@ -1,4 +1,3 @@
-/// The saved form of the parameters: "Luup", a version, then the three values, little-endian.
 namespace luup.state
 
 pub const SIZE: u64 = 32
@@ -17,7 +16,6 @@ fn put(mut out: [u8], at: u64, word: u64) {
     for i in 0..8 { out[at + i] = (word >> (i * 8)).to_u8() }
 }
 
-/// The values in `bytes`, brought within range. All or nothing: `None` if any part is unusable.
 pub fn decode(bytes: [u8]) -> Option<[f64; 3]> {
     if bytes.len() != SIZE { return .None }
     if std.bytes.load_u32_le(bytes, 0) != MAGIC { return .None }

@@ -1,8 +1,5 @@
-/// The looper itself, with no knowledge of CLAP and no raw pointers. It is driven one stereo frame
-/// at a time, so every decision lands on an exact sample whatever block size the host uses.
-///
-/// Pressing (`active` 0 -> 1) records into a free slot at once, while an older loop keeps playing
-/// until we know what the press means:
+/// Pressing (`active` 0 -> 1) records at once, but an older loop keeps playing until we know what
+/// the press means:
 /// - let go before the reset deadline: a reset. The take is dropped and the old loop fades out.
 /// - still held at the deadline: a new take. The old loop stops, and letting go loops the take.
 namespace luup.engine
@@ -10,22 +7,17 @@ namespace luup.engine
 /// One slot plays, one fades out after a reset, and one is free to record.
 const SLOTS: u64 = 3
 
-/// Length of the declicking fade at a loop's seam, and the shortest fade-out.
 const SEAM_MS: f64 = 3.0
 
-/// Can't hold the number of a slot that doesn't exist.
 type SlotIndex = u64 where self < 3
 
-/// A recording that plays round and round.
 @derive(Copy)
 struct Loop {
-    /// Length in frames, never 0.
     len: u64
     /// Frames on tape: `len`, then a few more that smooth the seam.
     written: u64
     pos: u64 = 0
     first_pass: bool = true
-    /// Falls from 1 to 0 by `fade_step` a frame. A step of 0 means the loop isn't fading.
     fade: f64 = 1.0
     fade_step: f64 = 0.0
 }
@@ -33,18 +25,14 @@ struct Loop {
 @derive(Copy)
 enum Slot { Empty, Playing(Loop) }
 
-/// The `active` switch, and what only exists in each of its positions.
 @derive(Copy)
 enum Switch {
     Off
-    /// Recording into `slot`, which stays `Empty` until the take becomes a loop.
+    /// `slot` stays `Empty` until the take becomes a loop.
     Recording {
         slot: SlotIndex
-        /// Frames since the press.
         held: u64
-        /// From this many frames on, the press is a take and not a reset.
         deadline: u64
-        /// The press may still turn out to be a reset, so the old loop is still playing.
         undecided: bool
     }
     /// Still on, but the take filled the tape and already loops.
@@ -53,7 +41,6 @@ enum Switch {
 
 @derive(Copy)
 pub struct Engine {
-    /// The longest loop, in frames.
     priv capacity: u64
     priv seam: u64
     priv sample_rate: f64
@@ -68,7 +55,7 @@ pub struct Settings {
     pub release_ms: f64
 }
 
-/// `ms` in frames, rounded up: "less than `ms`" is then "fewer than this many frames".
+/// Rounds up, so that "less than `ms`" is "fewer than this many frames".
 fn frames_of(ms: f64, sample_rate: f64) -> u64 {
     let exact = ms * sample_rate / 1000.0
     let whole = exact.to_u64()
@@ -87,21 +74,16 @@ pub fn Engine.new(capacity: u64, sample_rate: f64) -> Engine {
 
 pub fn Engine.rate(e: Engine) -> f64 { e.sample_rate }
 
-/// How many samples the tape needs: for each slot `capacity + seam` interleaved stereo frames.
 pub fn Engine.tape_samples(e: Engine) -> u64 { SLOTS * (e.capacity + e.seam) * 2 }
 
-/// Forgets every recording at once, without a fade.
 pub fn Engine.clear(mut e: Engine) { e = Engine.new(e.capacity, e.sample_rate) }
 
-/// Whether anything is being recorded or played.
 pub fn Engine.is_busy(e: Engine) -> bool {
     if e.switch is .Recording { .. } { return true }
     for slot in e.slots { if slot is .Playing(_) { return true } }
     false
 }
 
-/// Applies `settings`, then records the interleaved stereo frames in `block` and replaces them
-/// with the loop. The live input is never in the output.
 pub fn Engine.render(mut e: Engine, settings: Settings, mut tape: [f32], mut block: [f32]) {
     check_sizes(e, tape.len(), block.len())
     set_active(mut e, settings)
@@ -140,7 +122,6 @@ fn set_active(mut e: Engine, settings: Settings) {
     }
 }
 
-/// An empty slot, or else the one that has faded the furthest.
 fn free_slot(e: Engine) -> SlotIndex {
     let best: u64 = 0
     let best_fade: f64 = 2.0
@@ -158,7 +139,6 @@ fn free_slot(e: Engine) -> SlotIndex {
     SlotIndex(best)
 }
 
-/// The press has proved to be a new take, so the loop before it stops.
 fn stop_old_loop(mut e: Engine) {
     for i in 0..SLOTS {
         if e.slots[i] is .Playing(l) && l.fade_step == 0.0 {
@@ -167,8 +147,7 @@ fn stop_old_loop(mut e: Engine) {
     }
 }
 
-/// Fades the playing loop over `frames`. A tail left by an earlier reset hurries up when that
-/// happens, so that a slot is always free for the next take.
+/// A tail left by an earlier reset hurries up, so that a slot is always free for the next take.
 fn fade_out_all(mut e: Engine, frames: u64) {
     let quick = 1.0 / e.seam.to_f64()
     let step = 1.0 / std.num.max(frames, e.seam).to_f64()
@@ -184,7 +163,6 @@ fn fade_out_all(mut e: Engine, frames: u64) {
     }
 }
 
-/// Where `slot` keeps frame `at` on the tape. Traps before one slot could reach into the next.
 fn tape_index(e: Engine, slot: SlotIndex, at: u64) -> u64
     requires at < e.capacity + e.seam
 {
@@ -197,10 +175,9 @@ fn record(e: Engine, mut tape: [f32], slot: SlotIndex, at: u64, left: f32, right
     tape[k + 1] = finite_or_silence(right)
 }
 
-/// Keeps a broken sample from another plugin (NaN or infinity) from repeating with the loop.
+/// Keeps a NaN from another plugin from repeating with the loop.
 fn finite_or_silence(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
 
-/// Takes one frame of input and returns one frame of loop.
 fn frame(mut e: Engine, mut tape: [f32], left: f32, right: f32) -> (f32, f32) {
     if e.switch is .Recording { slot, held, deadline, undecided } {
         let decided = held >= deadline
@@ -232,7 +209,6 @@ fn frame(mut e: Engine, mut tape: [f32], left: f32, right: f32) -> (f32, f32) {
                 l.written += 1
             }
             let (x, y) = read_loop(e, tape, slot, l, seam)
-            // Smoothstep: gentle at both ends of the fade.
             let gain = (l.fade * l.fade * (3.0 - 2.0 * l.fade)).to_f32()
             out_left += x * gain
             out_right += y * gain
@@ -248,12 +224,10 @@ fn frame(mut e: Engine, mut tape: [f32], left: f32, right: f32) -> (f32, f32) {
     (out_left, out_right)
 }
 
-/// The frame of `l` at its position, crossfaded with the end of the loop during the seam.
 fn read_loop(e: Engine, tape: [f32], slot: SlotIndex, l: Loop, seam: u64) -> (f32, f32) {
     let k = tape_index(e, slot, l.pos)
     if l.pos >= seam { return (tape[k], tape[k + 1]) }
     let rise = ((l.pos.to_f64() + 0.5) / seam.to_f64()).to_f32()
-    // The first time round, the loop rises from silence.
     if l.first_pass { return (tape[k] * rise, tape[k + 1] * rise) }
     let after = tape_index(e, slot, l.len + l.pos)
     let fall = 1.0 - rise

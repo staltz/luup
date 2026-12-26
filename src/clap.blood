@@ -1,7 +1,6 @@
 /// The parts of the CLAP 1.2 C ABI that Luup uses, laid out as in `include/clap`.
 namespace clap
 
-
 pub const PROCESS_ERROR: i32 = 0
 pub const PROCESS_CONTINUE: i32 = 1
 pub const PROCESS_CONTINUE_IF_NOT_QUIET: i32 = 2
@@ -13,7 +12,6 @@ pub const PARAM_IS_AUTOMATABLE: u32 = 32
 pub const PARAM_RESCAN_VALUES: u32 = 1
 pub const AUDIO_PORT_IS_MAIN: u32 = 1
 
-/// `clap_process_t`
 @repr(C) @derive(Copy)
 pub struct Process {
     pub steady_time: i64
@@ -27,7 +25,6 @@ pub struct Process {
     pub out_events: std.ffi.Ptr<EventList>
 }
 
-/// `clap_audio_buffer_t`
 @repr(C) @derive(Copy)
 pub struct AudioBuffer {
     pub data32: std.ffi.Ptr<std.ffi.MutPtr<f32>>
@@ -37,7 +34,6 @@ pub struct AudioBuffer {
     pub constant_mask: u64
 }
 
-/// `clap_input_events_t`. The functions are kept as plain addresses for `Host` to call.
 @repr(C) @derive(Copy)
 pub struct EventList {
     pub ctx: u64
@@ -45,14 +41,12 @@ pub struct EventList {
     pub get: u64
 }
 
-/// `clap_istream_t` or `clap_ostream_t`
 @repr(C) @derive(Copy)
 pub struct Stream {
     pub ctx: u64
     pub transfer: u64
 }
 
-/// `clap_host_t`
 @repr(C) @derive(Copy)
 pub struct HostTable {
     pub version: [u32; 3]
@@ -67,7 +61,6 @@ pub struct HostTable {
     pub request_callback: u64
 }
 
-/// `clap_host_params_t`
 @repr(C) @derive(Copy)
 pub struct HostParams {
     pub rescan: u64
@@ -75,7 +68,6 @@ pub struct HostParams {
     pub request_flush: u64
 }
 
-/// `clap_event_header_t`
 @repr(C) @derive(Copy)
 pub struct EventHeader {
     pub size: u32
@@ -85,7 +77,6 @@ pub struct EventHeader {
     pub flags: u32
 }
 
-/// `clap_event_param_value_t`
 @repr(C) @derive(Copy)
 pub struct ParamValue {
     pub header: EventHeader
@@ -98,7 +89,6 @@ pub struct ParamValue {
     pub value: f64
 }
 
-/// `clap_param_info_t`
 @repr(C) @derive(Copy)
 pub struct ParamInfo {
     pub id: u32
@@ -111,7 +101,6 @@ pub struct ParamInfo {
     pub default_value: f64
 }
 
-/// `clap_audio_port_info_t`
 @repr(C) @derive(Copy)
 pub struct AudioPortInfo {
     pub id: u32
@@ -122,7 +111,6 @@ pub struct AudioPortInfo {
     pub in_place_pair: u32
 }
 
-/// Functions the host passes as pointers.
 pub extern service Host {
     @indirect fn events_size(f: u64, list: std.ffi.Ptr<EventList>) -> u32
     @indirect fn events_get(f: u64, list: std.ffi.Ptr<EventList>, index: u32) -> Option<std.ffi.Ptr<EventHeader>>
@@ -132,14 +120,12 @@ pub extern service Host {
     @indirect fn params_rescan(f: u64, host: std.ffi.Ptr<HostTable>, flags: u32)
 }
 
-/// `text` as a C name, padded with NULs.
 pub fn name(text: str) -> [u8; 256] {
     let out: [u8; 256] = [0; 256]
     for i in 0..std.num.min(text.len(), 255) { out[i] = text.byte(i) }
     out
 }
 
-/// Writes `text` and a NUL to `out`, cutting it to fit `size` bytes.
 pub fn write_text(out: std.ffi.MutPtr<u8>, size: u64, text: str) needs { std.Unsafe } {
     if size == 0 { return }
     let end = text.floor_char_boundary(std.num.min(text.len(), size - 1))

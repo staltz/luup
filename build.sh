@@ -1,6 +1,4 @@
 #!/bin/sh
-# Builds build/Luup.clap for macOS on Apple silicon. `./build.sh install` also copies it to the
-# folder where hosts look for your own CLAP plugins.
 set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"

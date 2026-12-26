@@ -1,15 +1,12 @@
-/// The CLAP plugin: tables of functions for the host, and the functions in them.
-///
 /// Each instance is one C allocation, because a Blood call can't keep Blood memory after it
 /// returns. It starts with the `clap_plugin_t` the host sees.
 ///
-/// Raw pointers stay in this file. The engine only runs inside `step`, on slices with checked
-/// bounds. If a check ever fails there, Blood ends that call and `process` plays silence.
+/// The engine only runs inside `step`. If a check fails there, Blood ends that call before the bad
+/// access, and `process` plays silence instead of crashing the host.
 namespace luup.plugin
 
 const LONGEST_LOOP_SECONDS: f64 = 300.0
 
-/// Byte offsets inside an instance.
 const AT_PLUGIN_DATA: u64 = 8
 const AT_PARAMS: u64 = 96
 const AT_HOST: u64 = 120
@@ -17,15 +14,14 @@ const AT_TAPE: u64 = 128
 const AT_TAPE_LEN: u64 = 136
 const AT_ENGINE: u64 = 144
 
-/// The most frames `step` gets at once.
 const CHUNK: u64 = 128
 
-/// What `step` returns. A call that a failed check ended returns 0.
+/// What Blood returns from a call that a failed check ended.
 const STEP_FAILED: u32 = 0
 const STEP_IDLE: u32 = 1
 const STEP_BUSY: u32 = 2
 
-/// Word offsets inside the tables that `native/entry.c` makes room for.
+/// Word offsets inside the tables in `native/entry.c`.
 const FACTORY: u64 = 0
 const DESCRIPTOR: u64 = 4
 const FEATURES: u64 = 16
@@ -39,7 +35,6 @@ priv extern service C {
     fn tables() -> std.ffi.MutPtr<u64> = "luup_tables"
 }
 
-/// The addresses of the exports below, with signatures that Blood checks against them.
 priv extern service Exports {
     @c_symbol("luup_factory_count")
     fn factory_count() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>) -> u32>
@@ -91,7 +86,7 @@ priv extern service Exports {
     fn state_load() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.Ptr<clap.Stream>) -> bool>
 }
 
-/// `step`, called the way C would call it, so that a failed check ends there and not here.
+/// Calls `step` the way C would, so that a failed check ends there and not in the caller.
 priv extern service Guarded {
     @indirect fn step(
         f: u64,
@@ -102,8 +97,6 @@ priv extern service Guarded {
     ) -> u32
 }
 
-// Entry
-
 @export("luup_entry_init")
 pub fn entry_init(path: Option<std.ffi.Ptr<u8>>) -> bool {
     provide { std.Unsafe, C, Exports } {
@@ -113,7 +106,7 @@ pub fn entry_init(path: Option<std.ffi.Ptr<u8>>) -> bool {
             Exports.factory_descriptor().raw(),
             Exports.factory_create().raw(),
         ])
-        // The version is three 32-bit numbers, 1.2.11, then padding.
+        // Three 32-bit numbers, 1.2.11, then padding.
         fill(t.add(DESCRIPTOR), [
             1 | (2 << 32),
             11,
@@ -160,8 +153,6 @@ pub fn entry_get_factory(id: std.ffi.CStr) -> Option<std.ffi.Ptr<u64>> {
     provide { std.Unsafe, C } { .Some(std.ffi.Ptr.as_const(C.tables().add(FACTORY))) }
 }
 
-// Factory
-
 @export("luup_factory_count")
 pub fn factory_count(factory: std.ffi.Ptr<u8>) -> u32 { 1 }
 
@@ -206,9 +197,6 @@ pub fn factory_create(
     }
 }
 
-// Instance access
-
-/// The instance behind a `clap_plugin_t`.
 fn instance(plugin: std.ffi.Ptr<u8>) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
     let data = std.ffi.Ptr.from_raw<u64>(plugin.byte_add(AT_PLUGIN_DATA).raw())
     std.ffi.MutPtr.from_raw<u8>(data.read())
@@ -228,7 +216,6 @@ fn values_at(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<f64> needs { std.Unsafe } 
 
 fn value(p: std.ffi.MutPtr<u8>, id: u64) -> f64 needs { std.Unsafe } { values_at(p).read_at(id) }
 
-/// Ignores unknown parameters and values that aren't numbers.
 fn set_value(p: std.ffi.MutPtr<u8>, id: u64, v: f64) needs { std.Unsafe } {
     let .Some(param) = luup.params.find(id) else { return }
     if param.accept(v) is .Some(ok) { values_at(p).write_at(id, ok) }
@@ -241,8 +228,6 @@ fn settings(p: std.ffi.MutPtr<u8>) -> luup.engine.Settings needs { std.Unsafe } 
         release_ms: value(p, luup.params.RELEASE),
     }
 }
-
-// Plugin
 
 @export("luup_init")
 pub fn init(plugin: std.ffi.Ptr<u8>) -> bool { true }
@@ -263,9 +248,8 @@ fn free_tape(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, C } {
     if tape != 0 { C.free(std.ffi.MutPtr.from_raw<u8>(tape)) }
 }
 
-/// Sets aside the whole tape here, since the audio thread must not allocate. The system only
-/// backs the parts that get recorded with real memory. A loop survives reactivation at the same
-/// sample rate.
+/// Allocates the whole tape, since the audio thread must not. The system only backs the parts that
+/// get recorded with real memory.
 @export("luup_activate")
 pub fn activate(plugin: std.ffi.Ptr<u8>, sample_rate: f64, min_frames: u32, max_frames: u32) -> bool {
     if !(sample_rate >= 1000.0 && sample_rate <= 1000000.0) { return false }
@@ -311,7 +295,6 @@ fn forget_recordings(p: std.ffi.MutPtr<u8>) needs { std.Unsafe } {
 @export("luup_on_main_thread")
 pub fn on_main_thread(plugin: std.ffi.Ptr<u8>) {}
 
-/// The channels of one stereo port. A mono buffer stands in for both.
 @derive(Copy)
 struct Channels { left: std.ffi.MutPtr<f32>, right: std.ffi.MutPtr<f32> }
 
@@ -323,9 +306,6 @@ fn channels(b: clap.AudioBuffer) -> Option<Channels> needs { std.Unsafe } {
     .Some(Channels { left, right })
 }
 
-/// Runs the engine on one block of interleaved stereo, which goes in as input and comes out as
-/// loop. If a check fails, C code would have read or written the wrong memory. Here the call ends
-/// with `STEP_FAILED` before that happens, and the engine stays as it was.
 @export("luup_step")
 pub fn step(p: std.ffi.MutPtr<u8>, mut tape: [f32], mut block: [f32]) -> u32 {
     provide { std.Unsafe } {
@@ -336,8 +316,6 @@ pub fn step(p: std.ffi.MutPtr<u8>, mut tape: [f32], mut block: [f32]) -> u32 {
     }
 }
 
-/// Records the input and outputs only the loop, never the input. Parameter changes take effect on
-/// their own frame.
 @export("luup_process")
 pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32 {
     provide { std.Unsafe } {
@@ -371,7 +349,6 @@ pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32
             }
             let busy = render(p, input, output, done, frames)
 
-            // The output is never marked constant.
             let first = b.audio_outputs.read()
             first.constant_mask = 0
             b.audio_outputs.write(first)
@@ -380,11 +357,7 @@ pub fn process(plugin: std.ffi.Ptr<u8>, block: std.ffi.Ptr<clap.Process>) -> i32
     }
 }
 
-/// Renders frames `from` to `to` of the host's block, and returns whether the engine is busy.
-/// With no frames it still brings the engine up to date with the parameters.
-///
-/// The frames go through a buffer of our own, because the host may use the same memory for input
-/// and output.
+/// Copies the frames, because the host may use the same memory for input and output.
 fn render(
     p: std.ffi.MutPtr<u8>,
     input: Option<Channels>,
@@ -407,8 +380,7 @@ fn render(
             mut block[0..n * 2],
         )
         if result == STEP_FAILED {
-            // The buffer may hold live input or half a result. Silence is safe, and so is starting
-            // over with an empty tape.
+            // The buffer may hold live input or half a result.
             for i in 0..n * 2 { block[i] = 0.0 }
             forget_recordings(p)
         }
@@ -426,7 +398,6 @@ fn event_count(list: std.ffi.Ptr<clap.EventList>) -> u32 needs { std.Unsafe, cla
     clap.Host.events_size(list.read().size, list)
 }
 
-/// Event `i`, if it sets a parameter for the whole plugin.
 fn param_event(
     list: std.ffi.Ptr<clap.EventList>,
     i: u32,
@@ -434,7 +405,6 @@ fn param_event(
     let .Some(header) = clap.Host.events_get(list.read().get, list, i) else { return .None }
     let h = header.read()
     if h.space_id != 0 || h.kind != clap.EVENT_PARAM_VALUE { return .None }
-    // Too short to hold the fields read below.
     if h.size.to_u64() < std.mem.size_of<clap.ParamValue>() { return .None }
     .Some(std.ffi.Ptr.from_raw<clap.ParamValue>(header.raw()).read())
 }
@@ -453,8 +423,6 @@ pub fn get_extension(plugin: std.ffi.Ptr<u8>, id: std.ffi.CStr) -> Option<std.ff
     }
     provide { std.Unsafe, C } { .Some(std.ffi.Ptr.as_const(C.tables().add(at))) }
 }
-
-// Parameters
 
 @export("luup_params_count")
 pub fn params_count(plugin: std.ffi.Ptr<u8>) -> u32 { luup.params.COUNT.to_u32() }
@@ -511,7 +479,6 @@ pub fn params_from_text(
     true
 }
 
-/// Parameter changes while no audio runs. `process` picks up the Active switch.
 @export("luup_params_flush")
 pub fn params_flush(
     plugin: std.ffi.Ptr<u8>,
@@ -529,8 +496,6 @@ pub fn params_flush(
         }
     }
 }
-
-// Audio ports: one stereo input and one stereo output
 
 @export("luup_ports_count")
 pub fn ports_count(plugin: std.ffi.Ptr<u8>, is_input: bool) -> u32 { 1 }
@@ -556,9 +521,6 @@ pub fn ports_get(
     true
 }
 
-// State: the parameters. The recording isn't saved.
-
-/// Tells the host that parameter values changed without it asking for that.
 fn announce_values(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, clap.Host } {
     let host = std.ffi.Ptr.from_raw<clap.HostTable>(word_at(p, AT_HOST).read())
     let found = clap.Host.get_extension(host.read().get_extension, host, c"clap.params")
@@ -567,7 +529,6 @@ fn announce_values(p: std.ffi.MutPtr<u8>) needs { std.Unsafe, clap.Host } {
     if table.rescan != 0 { clap.Host.params_rescan(table.rescan, host, clap.PARAM_RESCAN_VALUES) }
 }
 
-/// The bytes left after the host moved `n` of `left`, unless it failed or claims too many.
 fn left_after(left: u64, n: i64) -> Option<u64> {
     if n <= 0 || n.to_u64() > left { return .None }
     .Some(left - n.to_u64())
